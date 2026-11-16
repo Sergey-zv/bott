@@ -6,7 +6,7 @@ import time
 from pathlib import Path
 
 import numpy as np
-from dataset import load_annotations
+from dataset import load_annotations, resolve_source_image
 from detection_metrics import match_detections, summarize
 from vision import ROOT, Vision, annotate, read_image, write_image
 
@@ -44,7 +44,7 @@ def fingerprint():
     files += [marker_path, marker_path.with_suffix(".json")]
     files += [weights, *sorted((ROOT / "assets").glob("*"))]
     source = (ROOT / config["source_dir"]).resolve()
-    files += [source / row["file"] for row in load_annotations()["images"]]
+    files += [resolve_source_image(row, source) for row in load_annotations()["images"]]
     for file in files:
         digest.update(str(file).encode("utf-8"))
         if file.is_file():
@@ -72,11 +72,11 @@ def evaluate(device=None):
     ui_checked = 0
     annotations = load_annotations()["images"]
     # Warmup is excluded from latency measurements.
-    first = read_image(source / annotations[0]["file"])
+    first = read_image(resolve_source_image(annotations[0], source))
     detector.observe(first)
     for annotation in annotations:
         detector.reset_tracking()
-        path = source / annotation["file"]
+        path = resolve_source_image(annotation, source)
         raw = read_image(path)
         start = time.perf_counter()
         obs, image = detector.observe(raw)

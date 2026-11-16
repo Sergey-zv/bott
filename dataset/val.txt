@@ -2,3 +2,12 @@
 ./images/val/2026-11-15_14-12-07.jpg
 ./images/val/2026-11-15_14-12-14.jpg
 ./images/val/2026-11-15_14-12-22.jpg
+./images/val/dusk-08.jpg
+./images/val/dusk-09.jpg
+./images/val/sunny-02.jpg
+./images/val/sunny-05.jpg
+./images/val/sunny-12.jpg
+./images/val/beach-03.jpg
+./images/val/beach-06.jpg
+./images/val/snow-03.jpg
+./images/val/snow-06.jpg

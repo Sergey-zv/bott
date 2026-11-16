@@ -5,6 +5,7 @@ import unittest
 import cv2
 import numpy as np
 from controller import Controller
+from dataset import load_annotations, resolve_source_image
 from screen_state import ScreenRecognizer
 from targeting import TargetSelector, select_target
 from vision import ROOT, Detection, Observation, normalize, read_image
@@ -89,6 +90,54 @@ class SelectionTests(unittest.TestCase):
         tracker.update([target()], 10)
         self.assertFalse(tracker.update([], 0).pending)
 
+    def test_camera_turn_left_preserves_target_id(self):
+        tracker = TargetSelector(1280, 720)
+        left_turtle = target((140, 260, 140, 120), .8)
+        first = tracker.update([left_turtle], 0)
+        # Bot rotates camera left (dx=-45) -> turtle shifts right on screen by ~240 px.
+        tracker.notify_camera_move(-45, 0)
+        shifted = target((380, 265, 145, 125), .82)
+        second = tracker.update([shifted], .15)
+        self.assertIs(second.target, shifted)
+        self.assertEqual(second.target_id, first.target_id)
+        self.assertFalse(second.pending)
+
+    def test_camera_turn_right_preserves_target_id(self):
+        tracker = TargetSelector(1280, 720)
+        right_turtle = target((960, 260, 140, 120), .8)
+        first = tracker.update([right_turtle], 0)
+        # Bot rotates camera right (dx=+45) -> turtle shifts left on screen by ~240 px.
+        tracker.notify_camera_move(45, 0)
+        shifted = target((720, 255, 145, 125), .82)
+        second = tracker.update([shifted], .15)
+        self.assertIs(second.target, shifted)
+        self.assertEqual(second.target_id, first.target_id)
+
+    def test_camera_turn_preserved_across_blurred_missed_frame(self):
+        tracker = TargetSelector(1280, 720)
+        left_turtle = target((100, 260, 120, 110), .8)
+        first = tracker.update([left_turtle], 0.0)
+        tracker.notify_camera_move(-120, 0)
+        # Frame 1 after turn: motion blur -> empty detections (must NOT wipe camera_dx!).
+        missed = tracker.update([], 0.25)
+        self.assertTrue(missed.pending)
+        # Frame 2 after turn: sharp frame -> turtle shifted +420 px to screen center.
+        centered = target((520, 265, 130, 115), .82)
+        recovered = tracker.update([centered], 0.50)
+        self.assertIs(recovered.target, centered)
+        self.assertEqual(recovered.target_id, first.target_id)
+        self.assertFalse(recovered.pending)
+
+    def test_camera_turn_still_rejects_wrong_direction_or_tiny_object(self):
+        tracker = TargetSelector(1280, 720)
+        tracker.update([target((540, 330, 200, 180), .8)], 0)
+        tracker.notify_camera_move(-45, 0)
+        # Camera turned left (objects should move right), but candidate jumped far left + shrunk.
+        wrong = target((120, 330, 50, 50), .9)
+        result = tracker.update([wrong], .15)
+        self.assertIsNone(result.target)
+        self.assertTrue(result.pending)
+
 
 class ConfiguredGraceTests(unittest.TestCase):
     """Phase 1: the running config, not class defaults, sets how long a flickering
@@ -169,8 +218,10 @@ class ScreenTests(unittest.TestCase):
         self.assertFalse(self.screen.observe(image).world_visible)
 
     def test_real_equipment_screens_not_world(self):
+        rows = {row["file"]: row for row in load_annotations()["images"]}
         for stamp in ("14-12-12", "14-12-18", "14-12-35"):
-            image = read_image(ROOT.parent / "fotoarc" / f"2026-11-15_{stamp}.png")
+            path = resolve_source_image(rows[f"2026-11-15_{stamp}.png"])
+            image = read_image(path)
             self.assertFalse(self.screen.observe(normalize(image)).world_visible)
 
 
@@ -250,6 +301,37 @@ class ControllerRecoveryTests(unittest.TestCase):
         self.controller.transition("KNIFE_ESC2", 0)
         self.assertEqual(self.controller.step(world(), 1).kind, "release")
         self.assertEqual(self.controller.state, "SEARCH")
+
+    def test_approach_readopts_id_right_after_camera_turn(self):
+        self.controller.transition("APPROACH", 0)
+        self.controller.engagement_id = 1
+        # Far-left target triggers a camera turn.
+        far_left = target((100, 260, 120, 110), .8)
+        act = self.controller.step(world(turtle=far_left, target_id=1), .1)
+        self.assertEqual(act.kind, "move")
+        # Next frame TargetSelector re-acquired with id=2 right after turn -> stay in APPROACH.
+        centered = target((560, 260, 120, 110), .8)
+        act = self.controller.step(world(turtle=centered, target_id=2), .3)
+        self.assertEqual(act.kind, "release")
+        self.assertEqual(self.controller.state, "APPROACH")
+        self.assertEqual(self.controller.engagement_id, 2)
+
+    def test_mid_approach_flicker_after_two_seconds_gets_grace(self):
+        self.controller.transition("APPROACH", 0)
+        self.controller.engagement_id = 1
+        small = target((614, 260, 52, 50), .8)
+        # Walk for 3 seconds (well beyond approach_grace_seconds from entry).
+        for t in (1.0, 2.0, 3.0):
+            self.controller.step(world(turtle=small, target_id=1), t)
+        # Target flickers out for 0.5s at t=3.5 -> must release and STAY in APPROACH!
+        act = self.controller.step(world(turtle=None), 3.5)
+        self.assertEqual(act.kind, "release")
+        self.assertEqual(self.controller.state, "APPROACH")
+        self.assertEqual(self.controller.failures, 0)
+        # Missing for > approach_grace_seconds since last_target_seen (3.0) -> fails at t=5.4.
+        self.controller.step(world(turtle=None), 5.4)
+        self.assertEqual(self.controller.state, "SEARCH")
+        self.assertEqual(self.controller.failures, 1)
 
 
 if __name__ == "__main__":

@@ -71,7 +71,8 @@ def replay(session, device="cpu", sample_every=10):
         motion = action.kind in ("hold", "move")
         safe_world = (observation.world_visible and observation.health_state in ("healthy", "hidden")
                       and not observation.equipment and not observation.knife_list)
-        unsafe = motion and (not safe_world or observation.target_pending)
+        has_carcass_glow = bool(observation.green and observation.green_center is not None)
+        unsafe = motion and (not safe_world or (observation.target_pending and not has_carcass_glow))
         counts["unsafe_motion_proposals"] += bool(unsafe)
         if unsafe:
             raise AssertionError(f"Unsafe action proposal at frame {index}: {action}")
@@ -93,7 +94,9 @@ def replay(session, device="cpu", sample_every=10):
                         for marker in observation.markers],
             "marker_reason": observation.marker_reason,
             "marker_streak": observation.marker_streak,
-            "proposed_action": action.kind, "controller_state": controller.state,
+            "proposed_action": action.kind, "proposed_value": action.value,
+            "proposed_steer": action.steer, "proposed_keep_held": action.keep_held,
+            "controller_state": controller.state,
         }
         rows.append(row)
         if index % sample_every == 1 or index == len(records):

@@ -19,6 +19,7 @@ runs/
 # Dataset scratch: ultralytics cache and debug previews (labels + images already tracked)
 dataset/labels/*.cache
 dataset/previews/
+**/train_aug/
 
 # OS / editor
 Thumbs.db

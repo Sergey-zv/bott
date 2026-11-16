@@ -1,5 +1,7 @@
 """Standard user32 input only. Every input operation checks focus and stop keys."""
 import ctypes
+import math
+import threading
 import time
 from ctypes import wintypes as wt
 
@@ -55,6 +57,25 @@ def down(vk):
     return bool(user32.GetAsyncKeyState(vk) & 0x8000)
 
 
+def split_move(dx, dy, max_step=8):
+    """Split a relative mouse delta into small smooth integer sub-steps summing exactly to (dx, dy)."""
+    dx, dy = int(dx), int(dy)
+    if dx == 0 and dy == 0:
+        return []
+    step_limit = max(1, int(max_step))
+    steps = max(1, math.ceil(max(abs(dx), abs(dy)) / step_limit))
+    result = []
+    prev_x, prev_y = 0, 0
+    for idx in range(1, steps + 1):
+        cur_x = round(dx * idx / steps)
+        cur_y = round(dy * idx / steps)
+        sx, sy = cur_x - prev_x, cur_y - prev_y
+        if sx or sy:
+            result.append((sx, sy))
+        prev_x, prev_y = cur_x, cur_y
+    return result
+
+
 class Interrupted(Exception):
     pass
 
@@ -94,11 +115,15 @@ class GameWindow:
 
 
 class SafeInput:
-    def __init__(self, window):
+    def __init__(self, window, micro_step=8, max_hold_gap=1.0):
         self.window = window
         self.held = set()
         self.mouse_held = False
         self.interrupted = lambda: False
+        self.micro_step = max(1, int(micro_step))
+        self.max_hold_gap = max(0.2, float(max_hold_gap))
+        self.hold_deadline = None
+        self._lock = threading.RLock()
 
     def guard(self):
         if self.interrupted():
@@ -119,48 +144,120 @@ class SafeInput:
         event.ki = KEYBDINPUT(0, scan, 0x0008 | (0x0002 if release else 0), 0, 0)
         self.send(event)
 
+    def _vk(self, name):
+        return 0x1B if name == "ESC" else ord(name.upper())
+
     def release(self):
-        errors = []
-        for vk in list(self.held):
-            try:
-                self.key(vk, True)
-                self.held.discard(vk)
-            except Exception as exc:  # noqa: BLE001 - try releasing every key even after a failure
-                errors.append(exc)
-        if self.mouse_held:
-            try:
-                event = INPUT(type=0)
-                event.mi.dwFlags = 0x0004
-                self.send(event)
-                self.mouse_held = False
-            except Exception as exc:  # noqa: BLE001 - release all inputs before reporting failures
-                errors.append(exc)
-        if errors:
-            raise RuntimeError(f"Input release failed: {errors}")
+        with self._lock:
+            self.hold_deadline = None
+            errors = []
+            for vk in list(self.held):
+                try:
+                    self.key(vk, True)
+                    self.held.discard(vk)
+                except Exception as exc:  # noqa: BLE001 - try releasing every key even after a failure
+                    errors.append(exc)
+            if self.mouse_held:
+                try:
+                    event = INPUT(type=0)
+                    event.mi.dwFlags = 0x0004
+                    self.send(event)
+                    self.mouse_held = False
+                except Exception as exc:  # noqa: BLE001 - release all inputs before reporting failures
+                    errors.append(exc)
+            if errors:
+                raise RuntimeError(f"Input release failed: {errors}")
+
+    def release_best_effort(self):
+        """Non-raising release for watchdog/emergency interrupts."""
+        try:
+            self.release()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def release_others(self, keep_vk):
+        """Release any held keys/mouse other than keep_vk."""
+        with self._lock:
+            errors = []
+            for vk in list(self.held):
+                if vk == keep_vk:
+                    continue
+                try:
+                    self.key(vk, True)
+                    self.held.discard(vk)
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(exc)
+            if self.mouse_held:
+                try:
+                    event = INPUT(type=0)
+                    event.mi.dwFlags = 0x0004
+                    self.send(event)
+                    self.mouse_held = False
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(exc)
+            if errors:
+                raise RuntimeError(f"Input release failed: {errors}")
+
+    def enforce_deadline(self, now):
+        """Auto-release sustained keys if main loop stops refreshing them."""
+        deadline = self.hold_deadline
+        if deadline is not None and now >= deadline and (self.held or self.mouse_held):
+            self.release_best_effort()
 
     def sleep(self, duration):
         end = time.monotonic() + duration
         while time.monotonic() < end:
             self.guard()
-            time.sleep(.01)
+            time.sleep(min(.01, max(0.0, end - time.monotonic())))
 
-    def hold(self, name, duration):
-        self.guard()
-        vk = 0x1B if name == "ESC" else ord(name.upper())
-        self.held.add(vk)
-        try:
-            self.key(vk)
-            self.sleep(duration)
-        finally:
-            self.release()
-
-    def move(self, dx, dy):
-        self.guard()
+    def _send_mouse_step(self, dx, dy):
         event = INPUT(type=0)
         event.mi = MOUSEINPUT(int(dx), int(dy), 0, 0x0001, 0, 0)
         self.send(event)
 
+    def move(self, dx, dy, step_delay=.004):
+        self.guard()
+        substeps = split_move(dx, dy, self.micro_step)
+        for index, (sx, sy) in enumerate(substeps):
+            self.guard()
+            with self._lock:
+                self._send_mouse_step(sx, sy)
+            if index + 1 < len(substeps) and step_delay > 0:
+                self.sleep(step_delay)
+
+    def hold(self, name, duration, steer=None, keep_held=False):
+        self.guard()
+        vk = self._vk(name)
+        start = time.monotonic()
+        self.release_others(vk)
+        with self._lock:
+            already_held = vk in self.held
+            if not already_held:
+                self.held.add(vk)
+        try:
+            if not already_held:
+                with self._lock:
+                    self.key(vk)
+            if keep_held:
+                self.hold_deadline = time.monotonic() + duration + self.max_hold_gap
+            if steer is not None:
+                sx, sy = int(steer[0]), int(steer[1])
+                if sx or sy:
+                    self.move(sx, sy)
+            remaining = duration - (time.monotonic() - start)
+            if remaining > 0:
+                self.sleep(remaining)
+            if keep_held:
+                # Refresh deadline after action completes so next inference frame has a safe window.
+                self.hold_deadline = time.monotonic() + self.max_hold_gap
+        except BaseException:
+            self.release()
+            raise
+        if not keep_held:
+            self.release()
+
     def click(self, point):
+        self.release()
         self.guard()
         bounds = self.window.bounds()
         x = bounds["left"] + round(bounds["width"] * point[0])
@@ -170,10 +267,12 @@ class SafeInput:
         self.sleep(.12)
         event = INPUT(type=0)
         event.mi.dwFlags = 0x0002
-        self.mouse_held = True
+        with self._lock:
+            self.mouse_held = True
         try:
             self.guard()
-            self.send(event)
+            with self._lock:
+                self.send(event)
             self.sleep(.07)
         finally:
             self.release()
@@ -181,9 +280,17 @@ class SafeInput:
     def execute(self, action):
         if action.kind in ("release", "stop"):
             self.release()
-        elif action.kind in ("tap", "hold"):
-            self.hold(action.value, action.duration or .08)
+        elif action.kind == "tap":
+            self.hold(action.value, action.duration or .08, keep_held=False)
+        elif action.kind == "hold":
+            self.hold(
+                action.value,
+                action.duration or .08,
+                steer=getattr(action, "steer", None),
+                keep_held=bool(getattr(action, "keep_held", False)),
+            )
         elif action.kind == "move":
+            self.release()
             self.move(*action.value)
         elif action.kind == "click":
             self.click(action.value)

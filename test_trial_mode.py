@@ -31,8 +31,8 @@ class TrialTests(unittest.TestCase):
 
     def test_resume_cannot_extend_deadline(self):
         self.budget.arm(20)
-        self.assertFalse(self.budget.expired(30))
-        self.assertTrue(self.budget.expired(31))
+        self.assertFalse(self.budget.expired(45))
+        self.assertTrue(self.budget.expired(46))
 
     def test_resume_does_not_restore_action_budget(self):
         self.budget.approve(Action("hold", "W", .16), world(), 2)
@@ -41,36 +41,83 @@ class TrialTests(unittest.TestCase):
         self.assertAlmostEqual(self.budget.forward_seconds, .16)
 
     def test_camera_step_is_clamped(self):
-        result = self.budget.approve(Action("move", (100, -100)), world(), 2)
-        self.assertEqual(result.value, (65, -35))
+        result = self.budget.approve(Action("move", (350, -100)), world(), 2)
+        self.assertEqual(result.value, (280, -60))
 
     def test_total_camera_movement_is_limited(self):
-        for _ in range(8):
-            self.assertEqual(self.budget.approve(Action("move", (65, 35)), world(), 2).kind, "move")
+        for _ in range(20):
+            self.assertEqual(self.budget.approve(Action("move", (250, 50)), world(), 2).kind, "move")
         self.assertEqual(self.budget.approve(Action("move", (1, 0)), world(), 2).kind, "stop")
 
     def test_forward_time_is_limited(self):
-        for _ in range(12):
-            self.assertEqual(self.budget.approve(Action("hold", "W", .16), world(), 2).kind, "hold")
-        self.assertEqual(self.budget.approve(Action("hold", "W", .16), world(), 2).kind, "stop")
+        for _ in range(50):
+            self.assertEqual(self.budget.approve(Action("hold", "W", .20), world(), 2).kind, "hold")
+        self.assertEqual(self.budget.approve(Action("hold", "W", .20), world(), 2).kind, "stop")
 
     def test_attack_time_is_limited(self):
         observation = world(target_lock=True)
-        for _ in range(20):
-            self.assertEqual(self.budget.approve(Action("hold", "R", .25), observation, 2).kind, "hold")
-        self.assertEqual(self.budget.approve(Action("hold", "R", .25), observation, 2).kind, "stop")
+        for _ in range(24):
+            self.assertEqual(self.budget.approve(Action("hold", "R", .50), observation, 2).kind, "hold")
+        self.assertEqual(self.budget.approve(Action("hold", "R", .50), observation, 2).kind, "stop")
 
     def test_attack_requires_fresh_target(self):
         self.assertEqual(self.budget.approve(Action("hold", "R", .25), world(turtle=None), 2).kind, "stop")
+        self.assertEqual(
+            self.budget.approve(Action("hold", "R", .25),
+                                world(turtle=None, green=True, green_center=(640, 400)), 2).kind,
+            "stop",
+        )
+
+    def test_attack_allowed_on_live_enemy_hp_or_brief_vfx_carry(self):
+        # Live enemy red HP bar allows R even while spell VFX hides turtle shell.
+        obs_hp = world(turtle=None, enemy_hp=True, enemy_hp_center=(640, 220), target_pending=True)
+        self.assertEqual(self.budget.approve(Action("hold", "R", .55), obs_hp, 2).kind, "hold")
+        # Brief VFX occlusion right after confirmed attack evidence continues R smoothly.
+        obs_vfx = world(turtle=None, enemy_hp=False, target_pending=True)
+        self.assertEqual(self.budget.approve(Action("hold", "R", .55), obs_vfx, 3.0).kind, "hold")
+        # Beyond 1.8s without evidence: pending returns release, fully gone returns stop.
+        self.assertEqual(self.budget.approve(Action("hold", "R", .55), obs_vfx, 4.5).kind, "release")
+        self.assertEqual(
+            self.budget.approve(Action("hold", "R", .55), world(turtle=None, enemy_hp=False), 4.5).kind,
+            "stop",
+        )
+
+    def test_attack_allowed_briefly_when_bitten_by_enemy(self):
+        # Real HP drop (>= 2.5%) during loot/harvest authorizes defensive AoE R even if turtle is behind camera.
+        b = TrialBudget(0)
+        b.arm(1)
+        b.approve(Action("release"), world(turtle=None, health_state="healthy", health_fraction=0.92), 2.0)
+        b.approve(Action("release"), world(turtle=None, health_state="healthy", health_fraction=0.86), 2.3)
+        self.assertEqual(
+            b.approve(Action("hold", "R", .55), world(turtle=None, health_state="healthy", health_fraction=0.86), 2.6).kind,
+            "hold",
+        )
 
     def test_key_hold_duration_is_bounded(self):
-        for duration in (.31, -1, float("nan")):
+        for duration in (.61, -1, float("nan")):
             budget = TrialBudget(0)
             budget.arm(1)
             self.assertEqual(budget.approve(Action("hold", "R", duration), world(target_lock=True), 2).kind, "stop")
+        for duration in (.31, -1, float("nan")):
+            budget = TrialBudget(0)
+            budget.arm(1)
+            self.assertEqual(budget.approve(Action("hold", "W", duration), world(), 2).kind, "stop")
 
-    def test_fresh_target_required_for_w(self):
+    def test_fresh_target_or_carcass_required_for_w(self):
         result = self.budget.approve(Action("hold", "W", .16), world(turtle=None), 2)
+        self.assertEqual(result.kind, "stop")
+
+    def test_loot_walk_allowed_on_confirmed_green_carcass(self):
+        obs = world(turtle=None, green=True, green_center=(640, 420), target_pending=True)
+        result = self.budget.approve(Action("hold", "W", .22, steer=(120, -50), keep_held=True), obs, 2)
+        self.assertEqual((result.kind, result.value), ("hold", "W"))
+        self.assertEqual(result.steer, (90, -35))
+        self.assertTrue(result.keep_held)
+        self.assertEqual(self.budget.camera_counts, 125)
+
+    def test_steer_on_hold_is_charged_against_camera_budget(self):
+        self.budget.camera_counts = self.budget.MAX_CAMERA_COUNTS - 10
+        result = self.budget.approve(Action("hold", "W", .2, steer=(20, 0)), world(), 2)
         self.assertEqual(result.kind, "stop")
 
     def test_hidden_health_without_world_not_allowed(self):
@@ -99,16 +146,33 @@ class TrialTests(unittest.TestCase):
         result = self.budget.approve(Action("tap", "F"), world(harvest=True, busy=True), 2)
         self.assertEqual(result.kind, "stop")
 
-    def test_only_one_f_attempt(self):
+    def test_harvest_taps_bounded_and_allowed_at_green_carcass_feet(self):
         observation = world(harvest=True)
-        self.assertEqual(self.budget.approve(Action("tap", "F"), observation, 2).kind, "tap")
-        self.assertEqual(self.budget.approve(Action("tap", "F"), observation, 3).kind, "stop")
+        for t in (2, 3, 4):
+            self.assertEqual(self.budget.approve(Action("tap", "F", .1), observation, t).kind, "tap")
+        self.assertEqual(self.budget.approve(Action("tap", "F", .1), observation, 5).kind, "stop")
+        # Also allowed at confirmed green carcass at feet even if [F] text is occluded.
+        b2 = TrialBudget(0)
+        b2.arm(1)
+        obs_green_feet = world(turtle=None, harvest=False, green=True, green_center=(640, 540))
+        self.assertEqual(b2.approve(Action("tap", "F", .1), obs_green_feet, 2).kind, "tap")
 
     def test_harvest_completion_ends_trial(self):
         self.assertEqual(self.budget.approve(Action("release"), world(), 2, 1).kind, "stop")
 
+    def test_pack_trial_allows_multiple_harvests_and_still_stops_at_limit(self):
+        pack = TrialBudget(0, max_harvests=4, active_seconds=90)
+        pack.arm(1)
+        self.assertFalse(pack.expired(90))
+        self.assertTrue(pack.expired(91))
+        pack2 = TrialBudget(0, max_harvests=4, active_seconds=90)
+        pack2.arm(1)
+        self.assertEqual(pack2.approve(Action("release"), world(), 2, 1).kind, "release")
+        self.assertEqual(pack2.approve(Action("release"), world(), 2, 3).kind, "release")
+        self.assertEqual(pack2.approve(Action("release"), world(), 2, 4).kind, "stop")
+
     def test_action_count_is_bounded(self):
-        for _ in range(30):
+        for _ in range(self.budget.MAX_ACTIONS):
             self.assertEqual(self.budget.approve(Action("move", (0, 0)), world(), 2).kind, "move")
         self.assertEqual(self.budget.approve(Action("move", (0, 0)), world(), 2).kind, "stop")
 

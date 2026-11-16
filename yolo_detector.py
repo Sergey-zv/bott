@@ -3,8 +3,31 @@ import math
 import os
 from pathlib import Path
 
+import cv2
 import numpy as np
 from vision import ROOT, Detection
+
+
+def normalize_daylight(image):
+    """Adapt cold/dark dusk/night world frames toward sunny daytime BGR balance for YOLO.
+
+    Leaves already-warm sunny daytime frames and dark UI menu screens (< 38 mean) untouched.
+    """
+    h = image.shape[0]
+    sample = image[round(h * 0.25):round(h * 0.85), :]
+    if sample.size == 0:
+        return image
+    cur = sample.mean(axis=(0, 1))
+    if float(cur.mean()) < 38.0 or (cur[2] >= 165.0 and (cur[0] - cur[2]) <= 4.0):
+        return image
+    target = np.array([170.0, 185.0, 198.0], dtype=np.float32)
+    gains = np.clip(target / np.maximum(cur.astype(np.float32), 35.0), 0.85, 2.8)
+    ramp = np.arange(256, dtype=np.float32)
+    out = np.empty_like(image)
+    for channel in range(3):
+        lut = np.clip(np.round(ramp * gains[channel]), 0, 255).astype(np.uint8)
+        out[:, :, channel] = cv2.LUT(image[:, :, channel], lut)
+    return out
 
 
 class YoloDetector:
@@ -16,6 +39,7 @@ class YoloDetector:
         self.iou = float(settings.get("iou", .5))
         self.imgsz = int(settings.get("imgsz", 640))
         self.max_det = int(settings.get("max_det", 32))
+        self.normalize_lighting = bool(settings.get("normalize_lighting", True))
         if not (0 < self.confidence <= 1 and 0 < self.iou <= 1):
             raise ValueError("YOLO confidence and IoU must be in (0, 1]")
         if self.imgsz < 320 or self.imgsz > 1280 or self.imgsz % 32:
@@ -37,7 +61,7 @@ class YoloDetector:
             from ultralytics import YOLO
 
             if self.device == "auto":
-                gpu_ready = torch.cuda.is_available() and torch.cuda.mem_get_info(0)[0] >= .75 * 2**30
+                gpu_ready = torch.cuda.is_available() and torch.cuda.mem_get_info(0)[0] >= .25 * 2**30
                 self.device = "0" if gpu_ready else "cpu"
             model_factory = YOLO
         elif self.device == "auto":
@@ -59,8 +83,9 @@ class YoloDetector:
         if image.ndim != 3 or image.shape[2] != 3 or image.dtype != np.uint8:
             raise ValueError("YOLO input must be a BGR uint8 HWC image")
         h, w = image.shape[:2]
+        source = normalize_daylight(image) if self.normalize_lighting else image
         results = self.model.predict(
-            source=np.ascontiguousarray(image), conf=self.confidence, iou=self.iou,
+            source=np.ascontiguousarray(source), conf=self.confidence, iou=self.iou,
             imgsz=self.imgsz, device=self.device, classes=self.class_ids,
             max_det=self.max_det, verbose=False, save=False,
         )

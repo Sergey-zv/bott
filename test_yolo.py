@@ -11,8 +11,8 @@ import numpy as np
 from dataset import build_dataset, load_annotations, yolo_label
 from detection_metrics import iou, match_detections, summarize
 from evaluate import fingerprint
-from vision import ROOT, Detection, Vision
-from yolo_detector import YoloDetector, select_target
+from vision import ROOT, Detection, Vision, read_image
+from yolo_detector import YoloDetector, normalize_daylight, select_target
 
 
 class Tensor:
@@ -135,6 +135,27 @@ class DetectorTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "CUDA error"):
             self.detector().detect(self.image)
 
+    def test_normalize_daylight_lifts_dusk_and_preserves_day_and_menus(self):
+        day = np.full((720, 1280, 3), (180, 195, 208), dtype=np.uint8)
+        self.assertIs(normalize_daylight(day), day)
+        menu = np.full((720, 1280, 3), (26, 28, 31), dtype=np.uint8)
+        self.assertIs(normalize_daylight(menu), menu)
+        dusk = np.full((720, 1280, 3), (130, 102, 92), dtype=np.uint8)
+        lifted = normalize_daylight(dusk)
+        self.assertIsNot(lifted, dusk)
+        mean_bgr = lifted.mean(axis=(0, 1))
+        self.assertGreater(mean_bgr[2], mean_bgr[1])
+        self.assertGreater(mean_bgr[1], mean_bgr[0])
+        self.assertGreater(mean_bgr[2], 185.0)
+        # YoloDetector applies normalize_daylight by default and skips it when disabled.
+        self.detector().detect(dusk)
+        passed = self.model.predict.call_args.kwargs["source"]
+        self.assertGreater(passed[:, :, 2].mean(), 185.0)
+        self.config["yolo"]["normalize_lighting"] = False
+        self.detector().detect(dusk)
+        raw_passed = self.model.predict.call_args.kwargs["source"]
+        self.assertLess(raw_passed[:, :, 2].mean(), 100.0)
+
 
 class MatchingTests(unittest.TestCase):
     def test_iou(self):
@@ -191,6 +212,52 @@ class DatasetAndIntegrationTests(unittest.TestCase):
             self.assertNotIn("14-21-", train)
             self.assertTrue((Path(temp) / "labels/train/2026-11-15_14-12-12.txt").exists())
 
+    def test_dataset_augmentation_is_train_only_and_valid_labels(self):
+        with tempfile.TemporaryDirectory() as temp:
+            build_dataset(destination=temp, augment=True)
+            train_lines = (Path(temp) / "train.txt").read_text("utf-8").splitlines()
+            val_lines = (Path(temp) / "val.txt").read_text("utf-8").splitlines()
+            test_lines = (Path(temp) / "test.txt").read_text("utf-8").splitlines()
+            self.assertGreater(len(train_lines), 280)
+            self.assertEqual(len(val_lines), 13)
+            self.assertEqual(len(test_lines), 11)
+            for forbidden in (
+                "14-21-", "dusk-08", "dusk-09", "sunny-02", "sunny-05", "sunny-12",
+                "beach-03", "beach-06", "snow-03", "snow-06", "14-11-24", "14-12-07",
+            ):
+                self.assertTrue(all(forbidden not in line for line in train_lines), forbidden)
+            for lbl in (Path(temp) / "labels" / "train_aug").glob("*.txt"):
+                for row in lbl.read_text("utf-8").splitlines():
+                    if not row.strip():
+                        continue
+                    parts = row.split()
+                    self.assertEqual(parts[0], "0")
+                    vals = [float(v) for v in parts[1:]]
+                    self.assertEqual(len(vals), 4)
+                    self.assertTrue(all(0.0 <= v <= 1.0 for v in vals))
+
+    def test_looted_husk_classifier_hits_only_butchered_carcasses(self):
+        """Butchered grey husks must be flagged, live/glowing carcasses must not."""
+        config = json.loads((ROOT / "config.json").read_text("utf-8"))
+        settings = config["looted_carcass"]
+        from vision import packed_carcass
+        cases = [
+            # (file, box_xywh, expected_looted)
+            ("dataset/images/train/snow-01.jpg", (666, 205, 307, 205), True),
+            ("dataset/images/train/snow-02.jpg", (474, 216, 249, 151), True),
+            ("dataset/images/train/snow-04.jpg", (755, 518, 245, 202), True),
+            ("dataset/images/train/snow-05.jpg", (333, 245, 269, 191), True),
+            ("dataset/images/train/snow-07.jpg", (371, 176, 243, 144), True),
+            # Live animals and unbutchered glowing carcasses stay False.
+            ("dataset/images/train/beach-05.jpg", (480, 196, 154, 166), False),
+            ("dataset/images/train/beach-05.jpg", (51, 189, 154, 108), False),
+            ("dataset/images/train/beach-01.jpg", (429, 371, 329, 310), False),
+            ("dataset/images/train/sunny-01.jpg", (0, 0, 1, 1), False),  # too small to judge
+        ]
+        for rel, box, expected in cases:
+            image = read_image(ROOT / rel)
+            self.assertEqual(packed_carcass(image, box, settings), expected, f"{rel} {box}")
+
     def test_target_selection_accepts_near_player_and_rejects_edges(self):
         body = Detection((560, 450, 160, 200), .99, "turtle")
         edge = Detection((100, 700, 120, 100), .98, "turtle")
@@ -232,6 +299,31 @@ class DatasetAndIntegrationTests(unittest.TestCase):
         self.assertEqual(image.shape, (720, 1280, 3))
         self.assertEqual(image.max(), 0)
         self.assertIsNone(vision.selector.last_target)
+
+    def test_green_detection_ignores_noise_and_picks_largest_cluster(self):
+        config = json.loads((ROOT / "config.json").read_text("utf-8"))
+        fake_detector = Mock()
+        fake_detector.detect.return_value = []
+        vision = Vision(config, detector=fake_detector)
+        from screen_state import ScreenState
+        with patch.object(vision.screen, "observe", return_value=ScreenState(True, True, "hidden")):
+            # Scattered 4 noise pixels -> must not trigger green or green_center.
+            noisy = np.zeros((720, 1280, 3), dtype=np.uint8)
+            for px, py in ((300, 300), (500, 350), (700, 400), (900, 450)):
+                noisy[py, px] = (0, 255, 0)
+            obs, _ = vision.observe(noisy)
+            self.assertFalse(obs.green)
+            self.assertIsNone(obs.green_center)
+
+            # Two clusters: small 20-px cluster at left (x=350) and large 120-px carcass glow at right (x=820).
+            # Must center on the large cluster (~820), not the empty midpoint (~585).
+            two = np.zeros((720, 1280, 3), dtype=np.uint8)
+            two[350:355, 348:352] = (0, 255, 0)
+            two[400:412, 815:825] = (0, 255, 0)
+            obs2, _ = vision.observe(two)
+            self.assertTrue(obs2.green)
+            self.assertIsNotNone(obs2.green_center)
+            self.assertGreater(obs2.green_center[0], 790)
 
 
 if __name__ == "__main__":
