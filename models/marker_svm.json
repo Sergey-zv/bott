@@ -1,0 +1,12 @@
+{
+  "type": "radial-contrast-HOG32-linear-SVM",
+  "margin_sign": -1,
+  "margin_threshold": 0.5,
+  "positive_patches": 4800,
+  "negative_patches": 10452,
+  "test_images_used_for_training": false,
+  "seed": 42,
+  "annotations_sha256": "d5102cfa2a0cc1a82bf3e19fdec2de36ba94fd1c65992c59e5f8403c6de647d4",
+  "weights_sha256": "5e38dc49f9cd95284faf212d3aeb6ca0cb082bcc126c6b0343b6d8163ab99cbf",
+  "limitations": "Bootstrap patch classifier; margin and score are not probabilities."
+}

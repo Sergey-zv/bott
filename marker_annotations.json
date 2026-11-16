@@ -1,0 +1,37 @@
+{
+  "coordinates": "pixels_on_1280x720",
+  "notes": "Small manually reviewed bootstrap set, not a general accuracy guarantee. Trial images are test-only. A natural turtle eye is an explicit hard negative.",
+  "images": [
+    {"file":"../fotoarc/2026-11-15_14-21-28.png","split":"train","centers":[[534,256]]},
+    {"file":"../fotoarc/2026-11-15_14-21-52.png","split":"train","centers":[[506,438]]},
+    {"file":"recordings/20261115-152140-003968/frame-000001.jpg","split":"train","centers":[[710,435]]},
+    {"file":"recordings/20261115-152140-003968/frame-000061.jpg","split":"train","centers":[[857,389]]},
+    {"file":"recordings/20261115-152140-003968/frame-000091.jpg","split":"train","centers":[[744,239]]},
+    {"file":"recordings/20261115-152140-003968/frame-000191.jpg","split":"train","centers":[[1045,261]]},
+    {"file":"recordings/20261115-152140-003968/frame-000201.jpg","split":"train","centers":[[1008,491]]},
+    {"file":"recordings/20261115-152140-003968/frame-000221.jpg","split":"train","centers":[[1128,405]]},
+    {"file":"recordings/20261115-152140-003968/frame-000231.jpg","split":"train","centers":[[726,338]]},
+    {"file":"../fotoarc/2026-11-15_14-12-12.png","split":"train","centers":[]},
+    {"file":"../fotoarc/2026-11-15_14-21-48.png","split":"val","centers":[[610,352]]},
+    {"file":"../fotoarc/2026-11-15_14-21-24.png","split":"val","centers":[[657,275]]},
+    {"file":"../fotoarc/2026-11-15_14-21-21.png","split":"val","centers":[[742,256]]},
+    {"file":"../fotoarc/2026-11-15_14-12-18.png","split":"val","centers":[]},
+    {"file":"diagnostics/trial-20261115-155558/raw-000005.jpg","split":"test","centers":[[847,434]]},
+    {"file":"diagnostics/trial-20261115-155558/raw-000008.jpg","split":"test","centers":[[749,468]]},
+    {"file":"diagnostics/trial-20261115-155558/raw-000046.jpg","split":"test","centers":[[447,302]]},
+    {"file":"diagnostics/trial-20261115-155558/raw-000050.jpg","split":"test","centers":[[600,312]]},
+    {"file":"diagnostics/trial-20261115-155307/raw-000001.jpg","split":"test","centers":[[557,257]]},
+    {"file":"../fotoarc/2026-11-15_14-12-22.png","split":"test","centers":[]}
+  ],
+  "negative_patches": [
+    {"file":"recordings/20261115-152140-003968/frame-000271.jpg","center":[792,441],"split":"train","reason":"Natural eye, not the circular UI overlay"},
+    {"file":"recordings/20261115-152140-003968/frame-000021.jpg","center":[753,483],"split":"train","reason":"Boot/shadow"},
+    {"file":"recordings/20261115-152140-003968/frame-000041.jpg","center":[507,392],"split":"train","reason":"Clothing/text"},
+    {"file":"recordings/20261115-152140-003968/frame-000121.jpg","center":[177,243],"split":"train","reason":"Ground texture"},
+    {"file":"recordings/20261115-152140-003968/frame-000161.jpg","center":[773,515],"split":"train","reason":"Blurred shadow"},
+    {"file":"recordings/20261115-152140-003968/frame-000171.jpg","center":[718,530],"split":"train","reason":"Blurred ground"},
+    {"file":"recordings/20261115-152140-003968/frame-000251.jpg","center":[1189,586],"split":"train","reason":"Shadow"},
+    {"file":"recordings/20261115-152140-003968/frame-000251.jpg","center":[647,571],"split":"train","reason":"Ground highlight"},
+    {"file":"recordings/20261115-152140-003968/frame-000311.jpg","center":[725,519],"split":"train","reason":"Boot/shadow"}
+  ]
+}

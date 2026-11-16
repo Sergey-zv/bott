@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Virtual environment
+.venv/
+
+# Ultralytics cache
+.ultralytics/
+
+# Generated / heavy / session artifacts
+diagnostics/
+recordings/
+training/
+runs/
+*.log
+
+# Dataset scratch: ultralytics cache and debug previews (labels + images already tracked)
+dataset/labels/*.cache
+dataset/previews/
+
+# OS / editor
+Thumbs.db
+.DS_Store
+.vscode/
+.idea/
+
+# Temp / one-off scripts
+_build_frames.py
+_sweep_live.py

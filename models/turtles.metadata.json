@@ -1,0 +1,22 @@
+{
+  "trained_at": "2026-11-15T08:06:03.934945+00:00",
+  "architecture": "YOLO11n",
+  "pretrained_source": "Ultralytics official yolo11n.pt",
+  "classes": [
+    "turtle"
+  ],
+  "epochs_requested": 80,
+  "imgsz": 640,
+  "batch": 2,
+  "device": "0",
+  "nominal_batch_size": 2,
+  "learning_rate": 0.0005,
+  "freeze": 0,
+  "warmup_bias_lr": 0.0,
+  "checkpoint": "C:\\Users\\Andromeda\\Documents\\archeage-turtle-bot\\training\\turtles-yolo11n-small-data\\weights\\best.pt",
+  "test_used_for_training": false,
+  "annotations_sha256": "f13f565065692fa9133f360519d278729274c0288d89db754b2fe7dd548be707",
+  "weights_sha256": "341abe9d2faf3c6f5d3e9c1a68db277c07289ba33a17f2737124ab42059c6ff8",
+  "torch": "2.7.1+cu128",
+  "limitations": "Small manually annotated bootstrap dataset; not validated for unattended play."
+}

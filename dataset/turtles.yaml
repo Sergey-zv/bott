@@ -1,0 +1,6 @@
+path: "C:/Users/Andromeda/Documents/archeage-turtle-bot/dataset"
+train: train.txt
+val: val.txt
+test: test.txt
+names:
+  0: turtle

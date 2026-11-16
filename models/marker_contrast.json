@@ -1,0 +1,20 @@
+{
+  "type": "masked-highpass-UI-consensus",
+  "correlation_threshold": 0.4,
+  "training_markers": 9,
+  "training_sources": [
+    "../fotoarc/2026-11-15_14-21-28.png",
+    "../fotoarc/2026-11-15_14-21-52.png",
+    "recordings/20261115-152140-003968/frame-000001.jpg",
+    "recordings/20261115-152140-003968/frame-000061.jpg",
+    "recordings/20261115-152140-003968/frame-000091.jpg",
+    "recordings/20261115-152140-003968/frame-000191.jpg",
+    "recordings/20261115-152140-003968/frame-000201.jpg",
+    "recordings/20261115-152140-003968/frame-000221.jpg",
+    "recordings/20261115-152140-003968/frame-000231.jpg"
+  ],
+  "test_images_used_for_training": false,
+  "annotations_sha256": "d5102cfa2a0cc1a82bf3e19fdec2de36ba94fd1c65992c59e5f8403c6de647d4",
+  "weights_sha256": "a2e7446bc0c812bc9e6c5f649d458e70fa00409b62a833d29116c0aaf4feb1a6",
+  "limitations": "Small bootstrap set; correlation is not a probability. Requires temporal and turtle checks."
+}

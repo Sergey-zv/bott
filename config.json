@@ -1,0 +1,67 @@
+{
+  "window_title": "ArcheAge Chronicles",
+  "source_dir": "../fotoarc",
+  "analysis_width": 1280,
+  "max_frame_age_seconds": 1.0,
+  "yolo": {
+    "weights": "models/turtles.pt",
+    "confidence": 0.30,
+    "iou": 0.5,
+    "imgsz": 1280,
+    "device": "auto",
+    "max_det": 32
+  },
+  "ui_threshold": 0.72,
+  "marker": {
+    "model": "models/marker_contrast.npz",
+    "confirm_frames": 2,
+    "max_gap_seconds": 0.8,
+    "max_speed_pixels_per_second": 600,
+    "roi_recovery": true
+  },
+  "stable_frames": 3,
+  "targeting": {
+    "memory_seconds": 1.8,
+    "association_distance": 0.07,
+    "max_scale_ratio": 3.0
+  },
+  "target_lock_grace_seconds": 0.6,
+  "low_health_fraction": 0.2,
+  "mouse_gain_x": 0.3,
+  "mouse_gain_y": 0.2,
+  "invert_y": false,
+  "aim_tolerance": 0.06,
+  "approach_grace_seconds": 1.5,
+  "attack_grace_seconds": 1.5,
+  "close_width_fraction": 0.105,
+  "attack_requires_target_lock": false,
+  "kill_hold_seconds": 4.5,
+  "approach_pulse": 0.16,
+  "attack_pulse": 0.25,
+  "scan_step": 65,
+  "scan_interval": 0.8,
+  "approach_timeout": 12,
+  "attack_timeout": 18,
+  "harvest_timeout": 18,
+  "loot_timeout": 10,
+  "max_harvest_attempts": 3,
+  "unknown_timeout": 4,
+  "max_failures": 3,
+  "max_session_minutes": 30,
+  "max_without_harvest_seconds": 90,
+  "harvest_key": "F",
+  "attack_key": "R",
+  "equipment_key": "I",
+  "equip_key": "F",
+  "forward_key": "W",
+  "allow_control": false,
+  "calibration_confirmed": false,
+  "knife_slot": [
+    0.224,
+    0.48
+  ],
+  "first_knife": [
+    0.078,
+    0.187
+  ]
+}
