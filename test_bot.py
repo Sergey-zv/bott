@@ -63,6 +63,7 @@ class StateTests(unittest.TestCase):
         self.assertEqual(act.value[1], 0)
 
     def test_approach_walks_and_steers_simultaneously_inside_cone(self):
+        self.bot.c["mmb_lock_on_turtle"] = False
         self.bot.transition("APPROACH", 0)
         # Small far turtle slightly left (w=52 < 64, cx=476, dx=-164 -> inside steer cone, outside deadzone).
         off_center = Detection((450, 280, 52, 50), .9, "turtle")
@@ -81,7 +82,7 @@ class StateTests(unittest.TestCase):
         act = self.bot.step(world(turtle=edge_side), 1)
         self.assertEqual(act.kind, "move")
         self.assertLess(act.value[0], -40)
-        # Broad attack cone (cx=440, dx=-200 <= 333): R doesn't need exact crosshair -> ATTACK!
+        # Broad attack cone (cx=440, dx=-200): already in melee range -> ATTACK directly!
         broad_front = Detection((350, 340, 180, 140), .9, "turtle")
         self.bot.step(world(turtle=broad_front), 1.2)
         self.assertEqual(self.bot.state, "ATTACK")
@@ -114,61 +115,58 @@ class StateTests(unittest.TestCase):
         self.assertEqual(act_center.kind, "release")
 
     def test_attack_enters_without_lock_when_not_required(self):
+        self.bot.c["mmb_lock_on_turtle"] = False
         self.bot.transition("APPROACH", 1)
-        obs = world(turtle=Detection((550, 340, 180, 140), .9, "test"))
+        obs = world(turtle=Detection((510, 340, 260, 160), .9, "test"))
         self.assertEqual(self.bot.step(obs, 2).kind, "release")
         self.assertEqual(self.bot.state, "ATTACK")
         action = self.bot.step(obs, 3)
-        self.assertEqual((action.kind, action.value), ("hold", "R"))
-        self.assertTrue(action.keep_held)
+        self.assertEqual((action.kind, action.value), ("mouse_tap", "left"))
 
     def test_attack_requires_three_locks(self):
+        self.bot.c["mmb_lock_on_turtle"] = False
         self.bot.c["attack_requires_target_lock"] = True
         self.bot.transition("APPROACH", 1)
-        obs = world(turtle=Detection((550, 340, 180, 140), .9, "test"), target_lock=True)
+        obs = world(turtle=Detection((510, 340, 260, 160), .9, "test"), target_lock=True)
         for t in (2, 3, 4):
             self.bot.step(obs, t)
         self.assertEqual(self.bot.state, "ATTACK")
         action = self.bot.step(obs, 5)
-        self.assertEqual((action.kind, action.value), ("hold", "R"))
+        self.assertEqual((action.kind, action.value), ("mouse_tap", "left"))
 
     def test_attack_hold_budget_finishes_into_loot_for_medium_target(self):
         self.bot.transition("ATTACK", 0)
-        obs = world(turtle=Detection((550, 340, 180, 140), .9, "test"))
-        held_total = 0.0
-        emitted = []
-        for t in range(1, 40):
-            action = self.bot.step(obs, t * 0.3)
-            if action.kind == "hold" and action.value == "R":
-                held_total += action.duration
-                emitted.append(action.duration)
+        obs = world(turtle=Detection((530, 340, 220, 160), .9, "test"))
+        taps = 0
+        for t in range(1, 45):
+            action = self.bot.step(obs, t * 0.25)
+            if action.kind == "mouse_tap" and action.value == "left":
+                taps += 1
             if self.bot.state != "ATTACK":
                 break
-        self.assertAlmostEqual(held_total, self.bot.c["kill_hold_seconds"], places=2)
+        self.assertGreaterEqual(taps, 5)
         self.assertEqual(self.bot.state, "LOOT")
-        self.assertTrue(emitted)
-        self.assertTrue(all(d <= self.bot.c["attack_pulse"] for d in emitted))
 
     def test_attack_hold_budget_returns_search_when_already_at_feet_without_green(self):
         self.bot.transition("ATTACK", 0)
         at_feet = world(turtle=Detection((480, 350, 320, 240), .9, "test"))
-        for t in range(1, 40):
-            self.bot.step(at_feet, t * 0.3)
+        for t in range(1, 45):
+            self.bot.step(at_feet, t * 0.25)
             if self.bot.state != "ATTACK":
                 break
         self.assertEqual(self.bot.state, "SEARCH")
 
     def test_attack_and_close_steps_forward_from_medium_range(self):
         self.bot.transition("ATTACK", 0)
-        # Medium-range close turtle: w=180/1280 = 0.141 (< close_width 0.165), y2=450/720=0.625, cy=0.535 (< 0.60).
-        medium = world(turtle=Detection((550, 320, 180, 130), .9, "turtle"))
-        keys = []
-        for step_idx in range(1, 15):
+        # Close-ish turtle not yet touching boots (w=220/1280 = 0.172 < close_width 0.20, y2=420/720=0.583 < 0.62):
+        # clicks LMB and periodically steps W closer!
+        medium = world(turtle=Detection((530, 300, 220, 120), .9, "turtle"))
+        actions = []
+        for step_idx in range(1, 16):
             act = self.bot.step(medium, step_idx * 0.3)
-            if act.kind == "hold":
-                keys.append(act.value)
-        self.assertIn("R", keys)
-        self.assertIn("W", keys)
+            actions.append((act.kind, act.value))
+        self.assertIn(("mouse_tap", "left"), actions)
+        self.assertIn(("hold", "W"), actions)
 
     def test_attack_early_kill_on_target_local_green_glow(self):
         self.bot.transition("ATTACK", 0)
@@ -210,7 +208,10 @@ class StateTests(unittest.TestCase):
     def test_approach_walks_toward_small_centered_target(self):
         self.bot.transition("APPROACH", 0)
         small = Detection((614, 250, 52, 50), .9, "turtle")
-        action = self.bot.step(world(turtle=small), 1)
+        # First frame on centered live turtle presses MMB to lock camera, then walks W.
+        act_mmb = self.bot.step(world(turtle=small), 1)
+        self.assertEqual((act_mmb.kind, act_mmb.value), ("mouse_tap", "middle"))
+        action = self.bot.step(world(turtle=small), 1.2)
         self.assertEqual((action.kind, action.value), ("hold", "W"))
         self.assertEqual(self.bot.state, "APPROACH")
 
@@ -286,7 +287,7 @@ class StateTests(unittest.TestCase):
         self.assertEqual(self.bot.state, "LOOT")
         act = self.bot.step(world(turtle=None, green=True, green_center=(640, 360)), 1.2)
         self.assertEqual((act.kind, act.value), ("hold", "W"))
-        self.assertTrue(act.keep_held)
+        self.assertFalse(act.keep_held)
 
     def test_loot_ignores_green_center_when_green_flag_is_false(self):
         self.bot.transition("LOOT", 0)
@@ -315,22 +316,23 @@ class StateTests(unittest.TestCase):
         t += 0.2
         act = self.bot.step(world(turtle=far_left, target_id=1), t)
         self.assertEqual(act.kind, "move")
-        # 3. Far and inside steer cone -> hold W + gentle steer.
+        # 3. Far and inside steer cone -> hold W + gentle steer (with mmb_lock_on_turtle disabled).
+        self.bot.c["mmb_lock_on_turtle"] = False
         t += 0.2
         approaching = Detection((460, 280, 52, 50), .88, "turtle")
         act = self.bot.step(world(turtle=approaching, target_id=1), t)
         self.assertEqual((act.kind, act.value), ("hold", "W"))
         self.assertIsNotNone(act.steer)
-        # 4. Centered in attack range (w=180, y2=480/720=0.667) -> transition to ATTACK.
+        # 4. Centered in close melee range (w=220, y2=480/720=0.667) -> transition to ATTACK.
         t += 0.2
-        in_range = Detection((550, 340, 180, 140), .9, "turtle")
+        in_range = Detection((530, 340, 220, 140), .9, "turtle")
         self.bot.step(world(turtle=in_range, target_id=1), t)
         self.assertEqual(self.bot.state, "ATTACK")
-        # 5. Hold R continuously until green carcass glow appears -> LOOT.
-        for _ in range(4):
+        # 5. Click LMB repeatedly until green carcass glow appears -> LOOT.
+        for _ in range(5):
             t += 0.25
             act = self.bot.step(world(turtle=in_range, target_id=1), t)
-            self.assertEqual(act.kind, "hold")
+            self.assertEqual((act.kind, act.value), ("mouse_tap", "left"))
         t += 0.25
         self.bot.step(world(turtle=in_range, target_id=1, green=True, green_center=(640, 410)), t)
         self.assertEqual(self.bot.state, "LOOT")
@@ -372,6 +374,18 @@ class StateTests(unittest.TestCase):
     def test_menu_timeout(self):
         self.bot.transition("KNIFE_OPEN", 1)
         self.assertEqual(self.bot.step(Observation(), 7).kind, "stop")
+
+    def test_knife_open_retries_equipment_key_and_recovers(self):
+        self.bot.transition("KNIFE_OPEN", 0.0, 1.0)
+        # Before 1.6s: waits without spamming I.
+        self.assertEqual(self.bot.step(world(missing_knife=True), 1.2).kind, "release")
+        # At 1.7s: game missed first I tap -> retries I!
+        retry = self.bot.step(world(missing_knife=True), 1.7)
+        self.assertEqual((retry.kind, retry.value), ("tap", "I"))
+        # Equipment opens -> clicks knife slot cleanly.
+        click = self.bot.step(Observation(equipment=True), 2.6)
+        self.assertEqual(click.kind, "click")
+        self.assertEqual(self.bot.state, "KNIFE_SLOT")
 
     def test_full_knife_flow(self):
         self.bot.transition("KNIFE_OPEN", 0)
@@ -484,20 +498,19 @@ class StateTests(unittest.TestCase):
     def test_attack_holds_r_through_spell_vfx_and_live_enemy_hp(self):
         self.bot.transition("ATTACK", 0)
         self.bot.engagement_id = 1
-        turtle = Detection((550, 340, 180, 140), .85, "turtle")
-        # Frame 1: start holding R.
+        turtle = Detection((530, 340, 220, 140), .85, "turtle")
+        # Frame 1: start attacking with LMB.
         act1 = self.bot.step(world(turtle=turtle, target_id=1), 0.2)
-        self.assertEqual((act1.kind, act1.value), ("hold", "R"))
-        self.assertGreaterEqual(act1.duration, 0.5)
-        # Frame 2: spell VFX obscures turtle shell (pending=True) -> MUST keep holding R!
-        act2 = self.bot.step(world(turtle=None, target_id=1, target_pending=True), 0.7)
-        self.assertEqual((act2.kind, act2.value), ("hold", "R"))
-        # Past kill_hold_seconds while live enemy_hp bar is STILL visible -> keep holding R!
+        self.assertEqual((act1.kind, act1.value), ("mouse_tap", "left"))
+        # Frame 2: brief occlusion obscures turtle shell (pending=True) -> keeps attacking LMB!
+        act2 = self.bot.step(world(turtle=None, target_id=1, target_pending=True), 0.5)
+        self.assertEqual((act2.kind, act2.value), ("mouse_tap", "left"))
+        # Past kill_hold_seconds while live enemy_hp bar is STILL visible -> keep attacking!
         self.bot.attack_held = self.bot.c["kill_hold_seconds"] + 0.5
-        act3 = self.bot.step(world(turtle=None, enemy_hp=True, enemy_hp_center=(640, 220)), 1.2)
-        self.assertEqual((act3.kind, act3.value), ("hold", "R"))
+        act3 = self.bot.step(world(turtle=None, enemy_hp=True, enemy_hp_center=(640, 220)), 1.0)
+        self.assertEqual((act3.kind, act3.value), ("mouse_tap", "left"))
         # Enemy HP bar vanishes + green carcass glow appears -> immediately switch to LOOT!
-        act4 = self.bot.step(world(turtle=None, enemy_hp=False, green=True, green_center=(640, 420)), 1.6)
+        act4 = self.bot.step(world(turtle=None, enemy_hp=False, green=True, green_center=(640, 420)), 1.4)
         self.assertEqual(self.bot.state, "LOOT")
 
     def test_harvest_records_busy_during_cooldown_and_never_interrupts_mid_animation(self):
@@ -522,8 +535,8 @@ class StateTests(unittest.TestCase):
         self.assertEqual(bot2.state, "LOOT")
 
     def test_damaged_live_turtle_interrupts_loot_and_harvest_to_fight_with_r(self):
-        # Scenario A (matches 14-09-31.jpg): standing on dead carcass with [F] prompt & green,
-        # while a damaged live turtle (enemy_hp=True) approaches -> MUST NOT harvest, MUST attack R!
+        # Scenario A: standing on dead carcass with [F] prompt & green, while a damaged
+        # live turtle (enemy_hp=True) approaches -> MUST NOT harvest, engages combat!
         self.bot.transition("LOOT", 0.0)
         obs_threat = world(
             green=True, green_center=(620, 560), harvest=True,
@@ -533,16 +546,15 @@ class StateTests(unittest.TestCase):
         self.bot.step(obs_threat, 0.6)
         self.assertEqual(self.bot.state, "ATTACK")
         act = self.bot.step(obs_threat, 0.9)
-        self.assertEqual((act.kind, act.value), ("hold", "R"))
+        self.assertEqual((act.kind, act.value), ("mouse_tap", "left"))
         # Scenario B: bitten from behind during HARVEST (health_fraction drops 0.90 -> 0.84) ->
-        # immediately switches to ATTACK and blasts AoE R even with no visible target/enemy_hp!
+        # turns around to locate the attacker (instead of swinging LMB into empty air)!
         bot2 = Controller(config())
         bot2.transition("HARVEST", 0.0)
         bot2.step(world(busy=True, health_fraction=0.90), 0.5)
-        bot2.step(world(busy=True, health_fraction=0.84), 0.8)
-        self.assertEqual(bot2.state, "ATTACK")
-        act2 = bot2.step(world(turtle=None, health_fraction=0.84), 1.1)
-        self.assertEqual((act2.kind, act2.value), ("hold", "R"))
+        act2 = bot2.step(world(busy=True, health_fraction=0.84), 0.8)
+        self.assertEqual(bot2.state, "SEARCH")
+        self.assertEqual(act2.kind, "move")
 
     def test_approach_switches_to_loot_if_target_is_already_green_carcass(self):
         self.bot.transition("APPROACH", 0.0)
@@ -556,15 +568,17 @@ class StateTests(unittest.TestCase):
     def test_distant_turtle_walks_closer_before_casting_magic(self):
         # Far (w=72, y2=0.41), medium (w=140, y2=0.51), AND wide sideways far turtles
         # (w=240/1280=0.188, y2=340/720=0.472 — tail stretched sideways 4m away!) are ALL
-        # outside AoE magic range -> APPROACH MUST keep walking closer with W!
+        # outside melee range -> APPROACH locks MMB once then keeps walking closer with W!
         self.bot.transition("APPROACH", 0.0)
         self.bot.engagement_id = 1
         far_turtle = Detection((604, 240, 72, 58), 0.85, "turtle")
+        act_mmb = self.bot.step(world(turtle=far_turtle, target_id=1), 0.1)
+        self.assertEqual((act_mmb.kind, act_mmb.value), ("mouse_tap", "middle"))
         act = self.bot.step(world(turtle=far_turtle, target_id=1), 0.3)
         self.assertEqual((act.kind, act.value), ("hold", "W"))
         self.assertEqual(self.bot.state, "APPROACH")
         wide_far_sideways = Detection((520, 220, 240, 120), 0.90, "turtle")
-        act_side = self.bot.step(world(turtle=wide_far_sideways, target_id=1), 0.6)
+        act_side = self.bot.step(world(turtle=wide_far_sideways, target_id=1, camera_locked=True), 0.6)
         self.assertEqual((act_side.kind, act_side.value), ("hold", "W"))
         self.assertEqual(self.bot.state, "APPROACH")
         # Even if ATTACK is entered while a sideways turtle is still far up the beach (y2=0.472),
@@ -574,13 +588,13 @@ class StateTests(unittest.TestCase):
         bot2.engagement_id = 1
         act2 = bot2.step(world(turtle=wide_far_sideways, target_id=1, enemy_hp=True), 0.3)
         self.assertEqual((act2.kind, act2.value), ("hold", "W"))
-        # Once truly close on the beach (w = 180/1280 = 0.141, y2 = 480/720 = 0.667 >= 0.64),
-        # APPROACH enters ATTACK and casts R!
-        close_turtle = Detection((550, 340, 180, 140), 0.9, "turtle")
-        self.bot.step(world(turtle=close_turtle, target_id=1), 0.9)
+        # Once truly close up (w = 220/1280 = 0.172, y2 = 480/720 = 0.667),
+        # APPROACH enters ATTACK and attacks with LMB!
+        close_turtle = Detection((530, 340, 220, 140), 0.9, "turtle")
+        self.bot.step(world(turtle=close_turtle, target_id=1, camera_locked=True), 0.9)
         self.assertEqual(self.bot.state, "ATTACK")
-        act3 = self.bot.step(world(turtle=close_turtle, target_id=1), 1.2)
-        self.assertEqual((act3.kind, act3.value), ("hold", "R"))
+        act3 = self.bot.step(world(turtle=close_turtle, target_id=1, camera_locked=True), 1.2)
+        self.assertEqual((act3.kind, act3.value), ("mouse_tap", "left"))
 
     def test_white_interact_diamond_detects_sunlit_carcass_without_green_glow(self):
         import cv2
@@ -622,17 +636,17 @@ class StateTests(unittest.TestCase):
             self.assertEqual(dy, 0)
 
     def test_attack_stops_promptly_after_kill_when_enemy_hp_vanishes_or_harvest_appears(self):
-        # Scenario A: live enemy_hp seen during fight -> vanishes for 3 frames -> stops R and goes to LOOT!
+        # Scenario A: live enemy_hp seen during fight -> vanishes for 3 frames -> stops LMB and goes to LOOT!
         self.bot.transition("ATTACK", 0.0)
         self.bot.engagement_id = 1
         close = Detection((530, 320, 220, 160), 0.9, "turtle")
-        for i in range(3):
-            act = self.bot.step(world(turtle=close, target_id=1, enemy_hp=True, enemy_hp_center=(640, 200)), 0.3 * (i + 1))
-            self.assertEqual((act.kind, act.value), ("hold", "R"))
+        for i in range(5):
+            act = self.bot.step(world(turtle=close, target_id=1, enemy_hp=True, enemy_hp_center=(640, 200)), 0.25 * (i + 1))
+            self.assertEqual((act.kind, act.value), ("mouse_tap", "left"))
         self.assertTrue(self.bot.attack_saw_enemy_hp)
         # Now turtle dies: enemy_hp disappears for 3 frames while corpse box is still visible!
         for j in range(3):
-            self.bot.step(world(turtle=close, target_id=1, enemy_hp=False), 1.2 + 0.2 * j)
+            self.bot.step(world(turtle=close, target_id=1, enemy_hp=False), 1.55 + 0.25 * j)
         self.assertEqual(self.bot.state, "LOOT")
         # Scenario B: [F] Разделать тушу pops up during ATTACK with no live enemy -> HARVEST_CONFIRM!
         bot2 = Controller(config())
@@ -690,6 +704,15 @@ class StateTests(unittest.TestCase):
         self.assertGreaterEqual(total_rotated, bot2.c["loot_scan_360_counts"])
         self.assertEqual(bot2.failures, 0)
 
+    def test_harvest_resumes_search_without_failure_when_carcass_vanishes_between_frames(self):
+        self.bot.transition("HARVEST", 0.0, 0.5)
+        self.bot.step(world(green=False, harvest=False, busy=False), 2.5)
+        self.assertEqual(self.bot.state, "HARVEST")
+        # Carcass finished/disappeared while busy fell between slow frames -> return to SEARCH with 0 failures.
+        self.bot.step(world(green=False, harvest=False, busy=False), 4.7)
+        self.assertEqual(self.bot.state, "SEARCH")
+        self.assertEqual(self.bot.failures, 0)
+
     def test_green_carcass_selector_prefers_closest_and_holds_hysteresis(self):
         import cv2
         from vision import Vision, read_image
@@ -741,22 +764,22 @@ class StateTests(unittest.TestCase):
 
     def test_attack_stops_immediately_after_kill_even_if_recently_bitten(self):
         # Player gets bitten at t=0.2 during combat, finishes turtle by t=1.3 -> must NOT
-        # keep spraying R into empty air for 3.5s after the turtle vanishes!
+        # keep attacking empty air for 3.5s after the turtle vanishes!
         self.bot.transition("ATTACK", 0.0)
         self.bot.engagement_id = 1
-        turtle = Detection((550, 350, 190, 140), .85, "turtle")
+        turtle = Detection((530, 350, 220, 140), .85, "turtle")
         self.bot.step(world(turtle=turtle, target_id=1, health_fraction=0.90, enemy_hp=True, enemy_hp_center=(640, 220)), 0.1)
         act_bite = self.bot.step(
-            world(turtle=turtle, target_id=1, health_fraction=0.80, enemy_hp=True, enemy_hp_center=(640, 220)), 0.2,
+            world(turtle=turtle, target_id=1, health_fraction=0.80, enemy_hp=True, enemy_hp_center=(640, 220)), 0.35,
         )
-        self.assertEqual((act_bite.kind, act_bite.value), ("hold", "R"))
+        self.assertEqual((act_bite.kind, act_bite.value), ("mouse_tap", "left"))
         self.bot.attack_held = 1.2
-        # By t=1.25 (>0.95s after bite), enemy HP vanishes for 3 frames with no turtle -> exits ATTACK to LOOT!
-        self.bot.step(world(turtle=None, health_fraction=0.80, enemy_hp=False), 1.25)
-        self.bot.step(world(turtle=None, health_fraction=0.80, enemy_hp=False), 1.40)
-        act_done = self.bot.step(world(turtle=None, health_fraction=0.80, enemy_hp=False), 1.55)
+        # By t=1.35 (>0.95s after bite), enemy HP vanishes for 3 frames with no turtle -> exits ATTACK to LOOT!
+        self.bot.step(world(turtle=None, health_fraction=0.80, enemy_hp=False), 1.35)
+        self.bot.step(world(turtle=None, health_fraction=0.80, enemy_hp=False), 1.60)
+        act_done = self.bot.step(world(turtle=None, health_fraction=0.80, enemy_hp=False), 1.85)
         self.assertEqual(self.bot.state, "LOOT")
-        self.assertNotEqual((act_done.kind, act_done.value), ("hold", "R"))
+        self.assertNotEqual((act_done.kind, act_done.value), ("mouse_tap", "left"))
 
     def test_loot_brakes_before_carcass_and_backs_up_on_overshoot(self):
         self.bot.transition("LOOT", 0.0)
@@ -798,6 +821,27 @@ class StateTests(unittest.TestCase):
             self.bot.step(world(turtle=live, turtles=[husk, live]), t)
         self.assertNotEqual(self.bot.state, "SEARCH")
 
+    def test_enemy_hp_turtle_is_attacked_even_if_looted_flagged(self):
+        # Even if looted=True is ever flagged on a turtle in cool shadow lighting,
+        # a visible enemy HP bar must keep the bot attacking instead of bouncing back to SEARCH!
+        turtle = Detection((500, 320, 220, 160), .9, "turtle")
+        turtle.looted = True
+        self.bot.step(world(turtle=turtle, target_id=1, enemy_hp=True), 1.0)
+        self.bot.step(world(turtle=turtle, target_id=1, enemy_hp=True), 1.3)
+        self.assertEqual(self.bot.state, "ATTACK")
+        act = self.bot.step(world(turtle=turtle, target_id=1, enemy_hp=True), 1.6)
+        self.assertEqual(self.bot.state, "ATTACK")
+        self.assertEqual((act.kind, act.value), ("mouse_tap", "left"))
+
+    def test_noon_shadow_live_turtle_not_marked_looted_by_vision(self):
+        from vision import Vision, read_image
+        cfg = config()
+        vis = Vision(cfg, detector=Mock(detect=Mock(return_value=[
+            Detection((988, 344, 137, 118), 0.9, "turtle"),
+        ])))
+        obs, _ = vis.observe(read_image(ROOT / "dataset/images/train/sample-noon-000096.jpg"), now=1.0)
+        self.assertFalse(obs.turtle.looted)
+
     def test_missing_knife_detected_via_toast_and_red_prohibit_icon(self):
         from vision import Vision, read_image
         cfg = config()
@@ -827,6 +871,162 @@ class StateTests(unittest.TestCase):
         obs_low, _ = vis_b5.observe(read_image(ROOT / "dataset/images/train/beach-05.jpg"), now=2.0)
         self.assertTrue(obs_low.enemy_hp)
         self.assertTrue(obs_low.green)
+
+    def test_recently_killed_carcass_is_never_reattacked_even_without_green(self):
+        # Wide turtle right at our feet (w/width >= 0.20) killed without green glow:
+        # ATTACK completes and records it in recent_kills so SEARCH skips it instead of re-attacking.
+        dead_shell = Detection((460, 290, 360, 230), .9, "turtle")
+        self.bot.transition("ATTACK", 1.0)
+        self.bot.engagement_id = 1
+        t = 1.0
+        for _ in range(20):
+            act = self.bot.step(world(turtle=dead_shell, target_id=1), t)
+            t += 0.30
+            if self.bot.state != "ATTACK":
+                break
+        self.assertEqual(self.bot.state, "SEARCH")
+        # Now SEARCH sees the same stationary dead shell for several frames: it must NOT re-enter APPROACH/ATTACK.
+        for _ in range(5):
+            act = self.bot.step(world(turtle=dead_shell, target_id=2), t)
+            t += 0.35
+            self.assertEqual(self.bot.state, "SEARCH")
+            self.assertNotEqual(act.kind, "hold")
+
+    def test_attack_exits_immediately_on_harvest_prompt_even_under_one_second(self):
+        turtle = Detection((520, 340, 220, 160), .9, "turtle")
+        self.bot.transition("ATTACK", 0.0)
+        self.bot.engagement_id = 1
+        act1 = self.bot.step(world(turtle=turtle, target_id=1), 0.1)
+        self.assertEqual((act1.kind, act1.value), ("mouse_tap", "left"))
+        # Even at t=0.45 (< min_attack_before_loot_seconds) and with target_pending=True,
+        # an active [F] prompt with no live enemy HP exits ATTACK immediately into HARVEST_CONFIRM.
+        act2 = self.bot.step(world(turtle=None, target_pending=True, harvest=True, enemy_hp=False), 0.45)
+        self.assertEqual(self.bot.state, "HARVEST_CONFIRM")
+        self.assertEqual(act2.kind, "release")
+
+    def test_search_and_approach_prioritize_flickering_green_carcass_over_live_turtle(self):
+        live = Detection((820, 320, 200, 160), .9, "turtle")
+        # SEARCH: green frame 1 -> 1-frame flicker off -> green frame 3 enters LOOT instead of APPROACHING live.
+        self.bot.step(world(turtle=live, target_id=1, green=True, green_center=(320, 420)), 0.1)
+        self.assertEqual(self.bot.state, "SEARCH")
+        self.bot.step(world(turtle=live, target_id=1, green=False), 0.2)
+        self.assertEqual(self.bot.state, "SEARCH")
+        self.bot.step(world(turtle=live, target_id=1, green=True, green_center=(320, 420)), 0.3)
+        self.assertEqual(self.bot.state, "LOOT")
+        # APPROACH: spotting an unassociated foreground green carcass switches to LOOT after 2 frames.
+        self.bot.transition("APPROACH", 1.0)
+        self.bot.engagement_id = 1
+        self.bot.step(world(turtle=live, target_id=1, green=True, green_center=(250, 390)), 1.1)
+        self.assertEqual(self.bot.state, "APPROACH")
+        self.bot.step(world(turtle=live, target_id=1, green=True, green_center=(250, 390)), 1.2)
+        self.assertEqual(self.bot.state, "LOOT")
+
+    def test_loot_bridges_green_flicker_without_chasing_unrelated_live_turtle(self):
+        unrelated_live = Detection((980, 300, 170, 130), .9, "turtle")
+        self.bot.transition("LOOT", 0.0)
+        # Frame 1: carcass glow at left-center (360, 350), gy < 0.56 * 720.
+        act1 = self.bot.step(world(turtle=unrelated_live, green=True, green_center=(360, 350)), 0.1)
+        self.assertEqual(self.bot.state, "LOOT")
+        # Frame 2: sparkle flickers off; must continue steering toward (360, 350) (left), NEVER toward (980, 300) (right)!
+        act2 = self.bot.step(world(turtle=unrelated_live, green=False), 0.25)
+        self.assertEqual(self.bot.state, "LOOT")
+        if act2.kind == "move":
+            self.assertLess(act2.value[0], 0)
+        elif act2.kind == "hold" and act2.steer is not None:
+            self.assertLess(act2.steer[0], 0)
+
+    def test_hp_bar_single_frame_flicker_does_not_interrupt_loot(self):
+        self.bot.transition("LOOT", 0.0)
+        self.bot.step(world(green=True, green_center=(640, 350), health_fraction=0.90), 0.1)
+        # 1-frame 0.03 flicker (grass over HP bar, no enemy_hp) must NOT trigger ATTACK.
+        self.bot.step(world(green=True, green_center=(640, 360), health_fraction=0.87), 0.2)
+        self.assertEqual(self.bot.state, "LOOT")
+        # Recovers cleanly next frame.
+        self.bot.step(world(green=True, green_center=(640, 370), health_fraction=0.90), 0.3)
+        self.assertEqual(self.bot.state, "LOOT")
+        # Two consecutive frames of >= 0.025 drop (or >= 0.05 hit) DOES trigger defensive turn/combat.
+        act_hit = self.bot.step(world(green=True, green_center=(640, 375), health_fraction=0.84), 0.4)
+        self.assertEqual(self.bot.state, "SEARCH")
+        self.assertEqual(act_hit.kind, "move")
+
+    def test_search_360_turns_onto_side_green_carcass_and_survives_slow_fps_flicker(self):
+        # During 360 search at ~4 FPS (0.25s/frame), spotting a green carcass on the right side
+        # immediately steers toward it instead of spinning away, holds through a 2-frame
+        # sparkle flicker (0.50s > old 0.45s limit), and enters LOOT once confirmed!
+        live_left = Detection((180, 320, 180, 140), 0.9, "turtle")
+        act1 = self.bot.step(world(turtle=live_left, green=True, green_center=(1060, 320)), 0.10)
+        self.assertEqual(self.bot.state, "SEARCH")
+        self.assertEqual(act1.kind, "move")
+        self.assertGreater(act1.value[0], 0)
+        # 2 frames of sparkle pulse-off at 0.25s intervals (0.50s total gap): must hold, never scan away or lock live_left!
+        for t in (0.35, 0.60):
+            act_wait = self.bot.step(world(turtle=live_left, green=False), t)
+            self.assertEqual(self.bot.state, "SEARCH")
+            self.assertEqual(act_wait.kind, "release")
+        # Sparkle returns -> immediately transitions to LOOT!
+        self.bot.step(world(turtle=live_left, green=True, green_center=(700, 340)), 0.85)
+        self.assertEqual(self.bot.state, "LOOT")
+
+    def test_loot_stops_early_and_brakes_before_running_past_carcass(self):
+        self.bot.transition("LOOT", 0.0)
+        # At gy = 0.53 * 720 = 382 (>= 0.51): short non-held step, never continuous W sprint!
+        act_brake = self.bot.step(world(green=True, green_center=(640, 382)), 0.2)
+        self.assertEqual((act_brake.kind, act_brake.value), ("hold", "W"))
+        self.assertFalse(act_brake.keep_held)
+        self.assertLessEqual(act_brake.duration, 0.12)
+        # At gy = 0.62 * 720 = 446 (>= 0.61): stops immediately before running over the carcass!
+        act_stop = self.bot.step(world(green=True, green_center=(640, 446)), 0.4)
+        self.assertEqual(act_stop.kind, "release")
+
+    def test_approach_brakes_near_turtle_and_recovers_with_s_if_overshot(self):
+        self.bot.c["mmb_lock_on_turtle"] = False
+        self.bot.transition("APPROACH", 0.0)
+        self.bot.engagement_id = 1
+        # Medium-distance turtle (w=140/1280=0.109 >= 0.095, y2=370/720=0.514 < 0.55):
+        # MUST use discrete non-held W steps (keep_held=False) so slow ~400ms frames never overshoot!
+        mid = Detection((570, 260, 140, 110), 0.85, "turtle")
+        act_step = self.bot.step(world(turtle=mid, target_id=1), 0.2)
+        self.assertEqual((act_step.kind, act_step.value), ("hold", "W"))
+        self.assertFalse(act_step.keep_held)
+        self.assertLessEqual(act_step.duration, 0.16)
+        # If the turtle somehow slips under/behind player (pending=True for >=0.45s), steps back ONCE with S!
+        self.assertEqual(self.bot.step(world(turtle=None, target_pending=True), 0.4).kind, "release")
+        act_back = self.bot.step(world(turtle=None, target_pending=True), 0.75)
+        self.assertEqual((act_back.kind, act_back.value), ("hold", "S"))
+        self.assertFalse(act_back.keep_held)
+        # Close-up turtle right in front (w=0.172 >= 0.165, y2=0.611 >= 0.50) enters ATTACK instead of running past!
+        self.bot.c["mmb_lock_on_turtle"] = False
+        self.bot.transition("APPROACH", 1.0)
+        self.bot.engagement_id = 2
+        wide_close = Detection((530, 300, 220, 140), 0.85, "turtle")  # w=0.172, y2=440/720=0.611 >= 0.50
+        self.bot.step(world(turtle=wide_close, target_id=2), 1.2)
+        self.assertEqual(self.bot.state, "ATTACK")
+
+    def test_low_hp_continues_farming_and_attack_starts_at_melee_range(self):
+        # 1. Low HP (e.g. from turtle bites) never stops the bot when stop_on_low_health=False.
+        self.bot.c["mmb_lock_on_turtle"] = False
+        self.bot.transition("APPROACH", 0.0)
+        self.bot.engagement_id = 1
+        # Close melee turtle (w=0.172 >= 0.165, y2=0.61 >= 0.50) enters ATTACK and clicks LMB!
+        close_turtle = Detection((530, 300, 220, 140), 0.90, "turtle")
+        self.bot.step(Observation(hud=True, alive=True, world_visible=True, health_state="low",
+                                  health_fraction=0.10, turtle=close_turtle, target_id=1), 0.2)
+        self.assertEqual(self.bot.state, "ATTACK")
+        act = self.bot.step(Observation(hud=True, alive=True, world_visible=True, health_state="low",
+                                        health_fraction=0.08, turtle=close_turtle, target_id=1), 0.4)
+        self.assertEqual((act.kind, act.value), ("mouse_tap", "left"))
+
+    def test_glare_missing_compass_with_visible_hp_nudges_camera_instead_of_stopping_early(self):
+        glare = Observation(hud=True, alive=True, world_visible=False, health_state="healthy")
+        self.assertEqual(self.bot.step(glare, 1.0).kind, "release")
+        # After 1.5s with HP still healthy (not a menu!), gently turns camera off the white glare
+        # instead of stopping at unknown_timeout=4.5s.
+        nudge = self.bot.step(glare, 3.0)
+        self.assertEqual(nudge.kind, "move")
+        self.assertNotEqual(self.bot.state, "STOPPED")
+        # Compass returns -> resumes hunting cleanly!
+        self.assertEqual(self.bot.step(world(), 3.4).kind, "move")
+        self.assertEqual(self.bot.state, "SEARCH")
 
 
 @unittest.skipUnless(WINDOWS, "Windows user32 tests run on Windows")
@@ -918,9 +1118,28 @@ class SafetyTests(unittest.TestCase):
                 self.io.move(10, 0)
             send.assert_not_called()
 
+    def test_mouse_tap_left_and_middle_send_down_up_without_cursor_move(self):
+        with patch("windows_io.down", return_value=False), \
+                patch.object(self.io, "send") as send, \
+                patch.object(self.io, "sleep"):
+            self.io.execute(Action("mouse_tap", "middle", 0.05))
+            flags = [call.args[0].mi.dwFlags for call in send.call_args_list]
+            self.assertEqual(flags, [0x0020, 0x0040])
+            self.assertFalse(self.io.mouse_held)
+            send.reset_mock()
+            self.io.execute(Action("mouse_tap", "left", 0.045))
+            flags = [call.args[0].mi.dwFlags for call in send.call_args_list]
+            self.assertEqual(flags, [0x0002, 0x0004])
+            self.assertFalse(self.io.mouse_held)
+
     def test_control_gate_default_closed(self):
+        c = config()
+        c.update(allow_control=False, calibration_confirmed=False)
         with self.assertRaises(RuntimeError):
-            control_gate(config())
+            control_gate(c)
+        c.update(allow_control=True, calibration_confirmed=False)
+        with self.assertRaises(RuntimeError):
+            control_gate(c)
 
     def test_control_gate_rejects_failed_evaluation(self):
         c = config()

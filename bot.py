@@ -15,7 +15,33 @@ from trial_mode import TrialBudget
 from vision import ROOT, Vision, annotate, write_image
 from windows_io import GameWindow, Interrupted, SafeInput, down, dpi_aware
 
+try:
+    from mss.exception import ScreenShotError
+except ImportError:
+    ScreenShotError = OSError
+
 logger = logging.getLogger(__name__)
+
+
+def _safe_write_image(path, image):
+    try:
+        write_image(path, image)
+        return True
+    except (OSError, cv2.error, ValueError) as exc:
+        logger.warning("Diagnostic image write skipped (%s): %s", path.name, exc)
+        return False
+
+
+def _prune_old_frames(out_dir, max_pairs=400):
+    try:
+        frames = sorted(out_dir.glob("frame-*.jpg"))
+        excess = len(frames) - max_pairs
+        for old in frames[:max(0, excess)]:
+            raw_pair = old.with_name(old.name.replace("frame-", "raw-", 1))
+            old.unlink(missing_ok=True)
+            raw_pair.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def control_gate(config, allow_bootstrap=False):
@@ -48,6 +74,7 @@ def main():
     parser.add_argument("--trial-seconds", type=int, default=None, help="Active seconds in --trial (15-120)")
     parser.add_argument("--seconds", type=float, default=0, help="0 = until F10 or Ctrl+C")
     parser.add_argument("--preview", action="store_true", help="Show an OpenCV preview window")
+    parser.add_argument("--save-frames", action="store_true", help="Save diagnostic frames every 2s instead of 8s")
     args = parser.parse_args()
     dpi_aware()
     config = json.loads((ROOT / "config.json").read_text("utf-8"))
@@ -85,7 +112,8 @@ def main():
                 config["yolo"]["imgsz"], config["yolo"]["confidence"],
                 detector.marker_enabled)
     controller = Controller(config)
-    trial = (TrialBudget(time.monotonic(), max_harvests=args.trial_harvests, active_seconds=args.trial_seconds)
+    trial = (TrialBudget(time.monotonic(), max_harvests=args.trial_harvests, active_seconds=args.trial_seconds,
+                         stop_on_low_health=config.get("stop_on_low_health", False))
              if args.trial else None)
     shutdown = threading.Event()
     started = threading.Event()
@@ -103,8 +131,9 @@ def main():
     # and immediately releases any sustained held key on pause/stop/focus-loss/timeout.
     def watchdog():
         f8_previous = False
-        try:
-            while not shutdown.wait(.01):
+        monitor_errors = 0
+        while not shutdown.wait(.01):
+            try:
                 if down(0x79):
                     shutdown.set()
                     controls.release_best_effort()
@@ -119,10 +148,18 @@ def main():
                     started.set()
                     tracking_reset.set()
                 f8_previous = f8
-        except Exception:
-            logger.exception("Input monitor failed")
-            controls.release_best_effort()
-            shutdown.set()
+                monitor_errors = 0
+            except Exception:
+                monitor_errors += 1
+                controls.release_best_effort()
+                paused.set()
+                tracking_reset.set()
+                if monitor_errors == 1 or monitor_errors >= 5:
+                    logger.exception("Input monitor error (%d/5)", monitor_errors)
+                if monitor_errors >= 5:
+                    shutdown.set()
+                    break
+                time.sleep(.05)
 
     watcher = threading.Thread(target=watchdog, daemon=True)
     watcher.start()
@@ -148,10 +185,12 @@ def main():
     last_harvest = begin
     previous_harvests = 0
     stale_frames = 0
+    input_errors = 0
     frames = 0
     total_harvests = 0
     executed_actions = 0
     stop_reason = "F10 or shutdown"
+    save_interval = 2.0 if args.save_frames else 8.0
     try:
         with mss.MSS() as capture:
             while not shutdown.is_set():
@@ -165,7 +204,7 @@ def main():
                     stop_reason = "Command time limit"
                     break
                 if not window.focused() or not started.is_set():
-                    controls.release()
+                    controls.release_best_effort()
                     detector.reset_tracking()
                     active_before = False
                     time.sleep(.05)
@@ -176,6 +215,7 @@ def main():
                     detector.reset_tracking()
                     tracking_reset.clear()
                     stale_frames = 0
+                    input_errors = 0
                     if trial is not None:
                         trial.arm(now)
                     logger.info("АКТИВЕН (F8): начинаю наблюдение и управление в окне игры.")
@@ -184,7 +224,7 @@ def main():
                     previous_harvests = 0
                 active_before = is_active
                 if not is_active:
-                    controls.release()
+                    controls.release_best_effort()
                     detector.reset_tracking()
                     time.sleep(.05)
                     continue
@@ -193,33 +233,41 @@ def main():
                     bounds = window.bounds()
                     raw = np.array(capture.grab(bounds))[:, :, :3]
                     obs, image = detector.observe(raw)
-                except (RuntimeError, ValueError) as exc:
+                except (RuntimeError, ValueError, OSError, cv2.error, ScreenShotError) as exc:
                     controls.release_best_effort()
                     paused.set()
                     tracking_reset.set()
+                    if "out of memory" in str(exc).lower() or "cuda" in str(exc).lower():
+                        try:
+                            import torch
+                            if torch.cuda.is_available():
+                                torch.cuda.empty_cache()
+                        except Exception:
+                            pass
                     logger.warning("Capture/frame paused cleanly: %s", exc)
-                    time.sleep(.1)
+                    time.sleep(.15)
                     continue
                 processing_ms = (time.monotonic()-captured_at)*1000
                 frames += 1
                 # Recheck after expensive recognition, never act on a stale focus.
                 if (shutdown.is_set() or paused.is_set() or not window.focused()
                         or tracking_reset.is_set()):
-                    controls.release()
+                    controls.release_best_effort()
                     continue
                 frame_age = time.monotonic() - captured_at
                 if input_enabled and frame_age > config["max_frame_age_seconds"]:
                     stale_frames += 1
-                    controls.release()
-                    if stale_frames >= 3:
+                    controls.release_best_effort()
+                    if stale_frames >= 5:
                         action = controller.stop("Inference frames consistently too old to act safely")
                     else:
-                        logger.warning("Skipping stale frame (%.0f ms, %d/3); keys released",
+                        logger.warning("Skipping stale frame (%.0f ms, %d/5); keys released",
                                        frame_age * 1000, stale_frames)
                         action = Action("release")
                 else:
                     stale_frames = 0
                     action = controller.step(obs, time.monotonic())
+                now = time.monotonic()
                 if controller.harvests != previous_harvests:
                     total_harvests += controller.harvests-previous_harvests
                     previous_harvests = controller.harvests
@@ -236,14 +284,15 @@ def main():
                         if action.kind == "stop":
                             controller.stop(action.value)
                     if args.trial and (now-last_save >= .5 or action.kind != "release"):
-                        write_image(out / f"raw-{frames:06d}.jpg", raw)
-                        write_image(out / f"frame-{frames:06d}.jpg", annotate(image, obs))
+                        _safe_write_image(out / f"raw-{frames:06d}.jpg", raw)
+                        _safe_write_image(out / f"frame-{frames:06d}.jpg", annotate(image, obs))
                         last_save = now
                     try:
                         # Action deadline guards against stuck execution without falsely
-                        # aborting a valid hold due to preceding inference time.
-                        action_deadline = time.monotonic() + max(0.5, float(action.duration or 0) + 0.45)
+                        # aborting a valid hold or multi-step camera turn on Windows 64Hz timer.
+                        action_deadline = time.monotonic() + max(1.2, float(action.duration or 0) + 0.65)
                         controls.execute(action)
+                        input_errors = 0
                         completed = True
                         if action.kind == "move":
                             detector.notify_camera_move(*action.value)
@@ -263,9 +312,15 @@ def main():
                     except Exception as exc:
                         controls.release_best_effort()
                         execution_error = str(exc)
-                        controller.stop(f"Input failed: {exc}")
-                        stop_reason = controller.reason
-                        logger.exception("Input execution failed; stopping without retry")
+                        input_errors += 1
+                        if input_errors < 3:
+                            paused.set()
+                            tracking_reset.set()
+                            logger.warning("Input paused cleanly (%d/3): %s", input_errors, exc)
+                        else:
+                            controller.stop(f"Input failed: {exc}")
+                            stop_reason = controller.reason
+                            logger.exception("Input execution failed %d times; stopping", input_errors)
                     finally:
                         action_deadline = None
                     if args.trial:
@@ -283,7 +338,9 @@ def main():
                             "world_visible": obs.world_visible, "HP": obs.health_state,
                             "target_id": obs.target_id, "pending": obs.target_pending,
                             "target_dx": target_dx, "target_w": target_w,
-                            "target_lock": obs.target_lock, "harvest_prompt": obs.harvest,
+                            "target_lock": obs.target_lock, "camera_locked": obs.camera_locked,
+                            "soft_marker": obs.soft_marker is not None,
+                            "harvest_prompt": obs.harvest,
                             "harvest_score": round(obs.scores.get("harvest", 0.0), 3),
                             "busy_score": round(obs.scores.get("busy", 0.0), 3),
                             "green": obs.green, "green_center": obs.green_center,
@@ -295,25 +352,29 @@ def main():
                                         for marker in obs.markers],
                             "busy": obs.busy, "confirmed_harvests": total_harvests,
                         }
-                        with (out / "actions.jsonl").open("a", encoding="utf-8") as stream:
-                            stream.write(json.dumps(event, ensure_ascii=False)+"\n")
+                        try:
+                            with (out / "actions.jsonl").open("a", encoding="utf-8") as stream:
+                                stream.write(json.dumps(event, ensure_ascii=False)+"\n")
+                        except OSError as exc:
+                            logger.warning("Failed to append actions.jsonl: %s", exc)
                     if controller.state == "STOPPED":
                         controls.release_best_effort()
                         logger.warning("Stopped: %s", controller.reason)
+                        stop_reason = controller.reason
                         paused.set()
                         if args.trial:
-                            stop_reason = controller.reason
                             break
                 if controller.state != last_state or now - last_log > 2:
                     dx_str = (f"{obs.turtle.center[0] - config['analysis_width'] * 0.5:+.0f}"
                               if obs.turtle is not None else "-")
                     tw_str = (f"{obs.turtle.box[2] / config['analysis_width']:.3f}"
                               if obs.turtle is not None else "-")
-                    logger.info("state=%s target=%.3f dx=%s w=%s enemy_hp=%s green=%s harvest=%s(%.2f) busy=%s(%.2f) "
+                    logger.info("state=%s target=%.3f dx=%s w=%s lock=%s soft=%s enemy_hp=%s green=%s harvest=%s(%.2f) busy=%s(%.2f) "
                                 "knife_missing=%s world=%s HP=%s id=%s pending=%s "
                                 "action=%s(%s) steer=%s held=%s atk=%.2f completed=%d %.0fms",
                                 controller.state, obs.scores.get("turtle", 0),
-                                dx_str, tw_str, obs.enemy_hp, obs.green, obs.harvest,
+                                dx_str, tw_str, obs.camera_locked, obs.soft_marker is not None,
+                                obs.enemy_hp, obs.green, obs.harvest,
                                 obs.scores.get("harvest", 0.0), obs.busy, obs.scores.get("busy", 0.0),
                                 obs.missing_knife, obs.world_visible, obs.health_state,
                                 obs.target_id, obs.target_pending,
@@ -321,9 +382,11 @@ def main():
                                 controller.attack_held, controller.harvests, processing_ms)
                     last_state, last_log = controller.state, now
                 overlay = None
-                if not args.trial and now - last_save > 2:
+                if not args.trial and (now - last_save >= save_interval or controller.state == "STOPPED"):
                     overlay = annotate(image, obs)
-                    write_image(out / f"frame-{frames:06d}.jpg", overlay)
+                    _safe_write_image(out / f"raw-{frames:06d}.jpg", raw)
+                    _safe_write_image(out / f"frame-{frames:06d}.jpg", overlay)
+                    _prune_old_frames(out, max_pairs=400)
                     last_save = now
                 if args.preview:
                     if overlay is None:
@@ -344,6 +407,8 @@ def main():
         try:
             controls.release()
             released = True
+        except Exception:
+            controls.release_best_effort()
         finally:
             result = {
                 "mode": mode, "frames": frames, "executed_actions": executed_actions,
@@ -351,7 +416,10 @@ def main():
                 "stop_reason": stop_reason, "input_released": released,
                 "trial": trial.summary() if trial is not None else None,
             }
-            (out / "result.json").write_text(json.dumps(result, indent=2), "utf-8")
+            try:
+                (out / "result.json").write_text(json.dumps(result, indent=2), "utf-8")
+            except OSError as exc:
+                logger.warning("Failed to write result.json: %s", exc)
             cv2.destroyAllWindows()
             logger.info("Finished: %s", result)
     return 0

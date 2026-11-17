@@ -115,9 +115,17 @@ class GameWindow:
 
 
 class SafeInput:
+    MOUSE_FLAGS = {
+        "left": (0x0002, 0x0004),
+        "lmb": (0x0002, 0x0004),
+        "middle": (0x0020, 0x0040),
+        "mmb": (0x0020, 0x0040),
+    }
+
     def __init__(self, window, micro_step=8, max_hold_gap=1.0):
         self.window = window
         self.held = set()
+        self._mouse_release_flags = set()
         self.mouse_held = False
         self.interrupted = lambda: False
         self.micro_step = max(1, int(micro_step))
@@ -145,7 +153,29 @@ class SafeInput:
         self.send(event)
 
     def _vk(self, name):
-        return 0x1B if name == "ESC" else ord(name.upper())
+        key = str(name).strip().upper()
+        named = {
+            "ESC": 0x1B, "ESCAPE": 0x1B, "SPACE": 0x20, "TAB": 0x09,
+            "ENTER": 0x0D, "RETURN": 0x0D, "SHIFT": 0x10, "CTRL": 0x11, "ALT": 0x12,
+        }
+        if key in named:
+            return named[key]
+        if len(key) == 1:
+            return ord(key)
+        raise ValueError(f"Unsupported key name: {name!r}")
+
+    def _release_mouse_locked(self, errors):
+        if self.mouse_held and not self._mouse_release_flags:
+            self._mouse_release_flags.add(0x0004)
+        for up_flag in list(self._mouse_release_flags):
+            try:
+                event = INPUT(type=0)
+                event.mi.dwFlags = up_flag
+                self.send(event)
+                self._mouse_release_flags.discard(up_flag)
+            except Exception as exc:  # noqa: BLE001 - release all inputs before reporting failures
+                errors.append(exc)
+        self.mouse_held = bool(self._mouse_release_flags)
 
     def release(self):
         with self._lock:
@@ -157,14 +187,7 @@ class SafeInput:
                     self.held.discard(vk)
                 except Exception as exc:  # noqa: BLE001 - try releasing every key even after a failure
                     errors.append(exc)
-            if self.mouse_held:
-                try:
-                    event = INPUT(type=0)
-                    event.mi.dwFlags = 0x0004
-                    self.send(event)
-                    self.mouse_held = False
-                except Exception as exc:  # noqa: BLE001 - release all inputs before reporting failures
-                    errors.append(exc)
+            self._release_mouse_locked(errors)
             if errors:
                 raise RuntimeError(f"Input release failed: {errors}")
 
@@ -187,14 +210,7 @@ class SafeInput:
                     self.held.discard(vk)
                 except Exception as exc:  # noqa: BLE001
                     errors.append(exc)
-            if self.mouse_held:
-                try:
-                    event = INPUT(type=0)
-                    event.mi.dwFlags = 0x0004
-                    self.send(event)
-                    self.mouse_held = False
-                except Exception as exc:  # noqa: BLE001
-                    errors.append(exc)
+            self._release_mouse_locked(errors)
             if errors:
                 raise RuntimeError(f"Input release failed: {errors}")
 
@@ -268,12 +284,33 @@ class SafeInput:
         event = INPUT(type=0)
         event.mi.dwFlags = 0x0002
         with self._lock:
+            self._mouse_release_flags.add(0x0004)
             self.mouse_held = True
         try:
             self.guard()
             with self._lock:
                 self.send(event)
             self.sleep(.07)
+        finally:
+            self.release()
+
+    def mouse_tap(self, button="left", duration=0.05):
+        key = str(button).strip().lower()
+        if key not in self.MOUSE_FLAGS:
+            raise ValueError(f"Unsupported mouse button: {button!r}")
+        down_flag, up_flag = self.MOUSE_FLAGS[key]
+        self.release()
+        self.guard()
+        event = INPUT(type=0)
+        event.mi.dwFlags = down_flag
+        with self._lock:
+            self._mouse_release_flags.add(up_flag)
+            self.mouse_held = True
+        try:
+            self.guard()
+            with self._lock:
+                self.send(event)
+            self.sleep(max(0.02, float(duration)))
         finally:
             self.release()
 
@@ -294,5 +331,7 @@ class SafeInput:
             self.move(*action.value)
         elif action.kind == "click":
             self.click(action.value)
+        elif action.kind == "mouse_tap":
+            self.mouse_tap(action.value or "left", action.duration or 0.05)
         else:
             raise ValueError(f"Unsupported action {action.kind}")

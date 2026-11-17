@@ -1,0 +1,7 @@
+{
+  "type": "two-state-reticle-templates",
+  "locked_threshold": 0.54,
+  "soft_threshold": 0.45,
+  "max_center_saturation": 100.0,
+  "weights_sha256": "aec1f89dc08b1dbe2831da23d16dd6c55dff9a650936a303139efcfd2fae1786"
+}

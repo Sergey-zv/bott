@@ -1,0 +1,6 @@
+path: C:/Users/Andromeda/Documents/archeage-turtle-bot/exit_data/yolo
+train: train.txt
+val: val.txt
+names:
+  0: exit_camp
+  1: exit_log

@@ -217,6 +217,20 @@ class ScreenTests(unittest.TestCase):
         image[:150] = 170
         self.assertFalse(self.screen.observe(image).world_visible)
 
+    def test_bright_glare_compass_corroborated_when_hp_visible(self):
+        image = np.full((720, 1280, 3), 242, np.uint8)
+        cv2.line(image, (420, 75), (860, 75), (250, 250, 250), 1)
+        reference = self.references[-1]
+        h, w = reference.shape[:2]
+        y, x = round(720 * .091), round(1280 * .489)
+        image[y:y + h, x:x + w] = np.clip(242 + (reference.astype(int) - 180) // 4, 240, 255).astype(np.uint8)
+        cv2.rectangle(image, (276, 643), (540, 651), (35, 35, 35), -1)
+        cv2.rectangle(image, (277, 644), (539, 650), (100, 100, 100), -1)
+        cv2.rectangle(image, (277, 644), (538, 650), (50, 70, 150), -1)
+        res = self.screen.observe(image)
+        self.assertTrue(res.world_visible)
+        self.assertEqual(res.health_state, "healthy")
+
     def test_real_equipment_screens_not_world(self):
         rows = {row["file"]: row for row in load_annotations()["images"]}
         for stamp in ("14-12-12", "14-12-18", "14-12-35"):
@@ -239,7 +253,10 @@ class ControllerRecoveryTests(unittest.TestCase):
         self.assertEqual(self.controller.step(Observation(), 5).kind, "stop")
 
     def test_visible_low_hp_stops_even_with_world_anchor(self):
-        self.assertEqual(self.controller.step(world(health_state="low"), 0).kind, "stop")
+        # Default config has stop_on_low_health=False so combat damage never stops the farm.
+        self.assertEqual(self.controller.step(world(health_state="low"), 0).kind, "move")
+        self.controller.c["stop_on_low_health"] = True
+        self.assertEqual(self.controller.step(world(health_state="low"), 1).kind, "stop")
 
     def test_occlusion_releases_attack_without_immediate_failure(self):
         self.controller.transition("ATTACK", 0)
@@ -264,7 +281,7 @@ class ControllerRecoveryTests(unittest.TestCase):
         obs = world(turtle=target(), target_id=1, target_lock=True)
         self.assertEqual(self.controller.step(obs, .2).kind, "release")
         self.assertEqual(self.controller.step(obs, .3).kind, "release")
-        self.assertEqual(self.controller.step(obs, .4).kind, "hold")
+        self.assertEqual(self.controller.step(obs, .4).kind, "mouse_tap")
 
     def test_pending_search_does_not_blindly_rotate(self):
         action = self.controller.step(world(target_pending=True), 0)
@@ -295,7 +312,7 @@ class ControllerRecoveryTests(unittest.TestCase):
         obs = world(turtle=target(), target_id=1, target_lock=True)
         self.assertEqual(self.controller.step(obs, .2).kind, "release")
         self.assertEqual(self.controller.step(obs, .3).kind, "release")
-        self.assertEqual(self.controller.step(obs, .4).kind, "hold")
+        self.assertEqual(self.controller.step(obs, .4).kind, "mouse_tap")
 
     def test_knives_flow_can_return_to_world_with_hidden_health(self):
         self.controller.transition("KNIFE_ESC2", 0)

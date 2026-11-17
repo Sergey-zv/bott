@@ -324,6 +324,174 @@ class DatasetAndIntegrationTests(unittest.TestCase):
             self.assertTrue(obs2.green)
             self.assertIsNotNone(obs2.green_center)
             self.assertGreater(obs2.green_center[0], 790)
+            # Tall wispy sunlit beach grass blades (85x110 box, sparse fill < 0.10) must NOT trigger obs.green.
+            grass = np.zeros((720, 1280, 3), dtype=np.uint8)
+            for bx in range(420, 505, 16):
+                grass[380:490, bx:bx + 2] = (110, 225, 165)
+            obs_grass, _ = vision.observe(grass, now=2.0)
+            self.assertFalse(obs_grass.green)
+
+    def test_real_dataset_glowing_carcasses_detected_without_false_positives(self):
+        from vision import read_image
+        from screen_state import ScreenState
+        config = json.loads((ROOT / "config.json").read_text("utf-8"))
+        fake_detector = Mock()
+        fake_detector.detect.return_value = []
+        vision = Vision(config, detector=fake_detector)
+
+        # Positive glowing carcasses must be caught even when YOLO misses the turtle box (no-YOLO fallback).
+        for rel in (
+            "dataset/images/train/beach-02.jpg",
+            "dataset/images/train/dusk-01.jpg",
+            "dataset/images/train/dusk-02.jpg",
+            "dataset/images/train/2026-11-15_14-08-39.jpg",
+            "dataset/images/val/2026-11-15_14-11-24.jpg",
+            "dataset/images/val/2026-11-15_14-12-07.jpg",
+        ):
+            with patch.object(vision.screen, "observe", return_value=ScreenState(True, True, "hidden")):
+                obs, _ = vision.observe(read_image(ROOT / rel), now=1.0)
+            self.assertTrue(obs.green, f"Missed glowing carcass in {rel}")
+            self.assertIsNotNone(obs.green_center, f"Missing green_center in {rel}")
+
+        # Far-left-edge distant carcass (beach-05.jpg) is caught when YOLO supplies the turtle box.
+        det_b5 = Mock()
+        det_b5.detect.return_value = [Detection((51, 189, 154, 108), 0.9, "turtle")]
+        vis_b5 = Vision(config, detector=det_b5)
+        with patch.object(vis_b5.screen, "observe", return_value=ScreenState(True, True, "hidden")):
+            obs_b5, _ = vis_b5.observe(read_image(ROOT / "dataset/images/train/beach-05.jpg"), now=1.0)
+        self.assertTrue(obs_b5.green)
+
+        # Sunlit moss, grass, snow, and non-carcass beach frames must NEVER trigger false green glow.
+        for rel in (
+            "dataset/images/train/beach-04.jpg",
+            "dataset/images/train/beach-08.jpg",
+            "dataset/images/train/sunny-06.jpg",
+            "dataset/images/train/sunny-07.jpg",
+            "dataset/images/train/snow-01.jpg",
+            "dataset/images/train/2026-11-15_14-09-01.jpg",
+            "dataset/images/train/2026-11-15_14-09-13.jpg",
+            "dataset/images/train/2026-11-15_14-10-52.jpg",
+        ):
+            with patch.object(vision.screen, "observe", return_value=ScreenState(True, True, "hidden")):
+                obs, _ = vision.observe(read_image(ROOT / rel), now=1.0)
+            self.assertFalse(obs.green, f"False positive green carcass on {rel} at {obs.green_center}")
+
+    def test_noon_sample_frames_world_visible_and_no_false_green(self):
+        from vision import read_image
+        config = json.loads((ROOT / "config.json").read_text("utf-8"))
+        fake_detector = Mock()
+        fake_detector.detect.return_value = []
+        vision = Vision(config, detector=fake_detector)
+
+        for rel, expected_hp in (
+            ("dataset/images/train/sample-noon-000016.jpg", "healthy"),
+            ("dataset/images/train/sample-noon-000086.jpg", "healthy"),
+            ("dataset/images/train/sample-noon-000181.jpg", "hidden"),
+            ("dataset/images/train/sample-noon-000246.jpg", "hidden"),
+            ("dataset/images/train/sample-noon-000328.jpg", "hidden"),
+        ):
+            obs, _ = vision.observe(read_image(ROOT / rel), now=1.0)
+            self.assertTrue(obs.world_visible, f"Missed world_visible on bright frame {rel}")
+            self.assertFalse(obs.green, f"False positive green on {rel} at {obs.green_center}")
+            self.assertEqual(obs.health_state, expected_hp, f"Wrong health_state on {rel}: {obs.health_state}")
+
+    def test_health_ignores_bright_sand_or_water_ripple_without_bar(self):
+        config = json.loads((ROOT / "config.json").read_text("utf-8"))
+        rec = Vision(config, detector=Mock()).screen
+        # Bright water/sand ripple inside the HP bar ROI must stay hidden (None), never low.
+        frame = np.full((720, 1280, 3), 192, dtype=np.uint8)
+        frame[642, :] = 172
+        frame[651, :] = 170
+        frame[645:650, ::7] = 178
+        self.assertIsNone(rec.health(frame))
+
+    def test_compass_visible_on_bright_sky_with_high_coverage(self):
+        config = json.loads((ROOT / "config.json").read_text("utf-8"))
+        rec = Vision(config, detector=Mock()).screen
+        # Bright sunlit sky/beach background where the white compass bar at y=0.104*720 (~75)
+        # has moderate contrast (score >= 0.32, < 0.48) with >85% aligned horizontal coverage.
+        frame = np.full((720, 1280, 3), 210, dtype=np.uint8)
+        frame[74:76, 420:860] = 248
+        frame[71:79, 639:641] = 250
+        frame[73:77, 636:644] = 246
+        visible, score, corroborated = rec.compass(frame)
+        self.assertTrue(visible, f"Bright-sky compass rejected: score={score:.3f}, corroborated={corroborated}")
+
+    def test_harvest_dataset_frames_detect_white_diamond_and_green_carcasses(self):
+        from vision import Detection, detect_carcass_diamonds, read_image
+        config = json.loads((ROOT / "config.json").read_text("utf-8"))
+        ann = json.loads((ROOT / "annotations.json").read_text("utf-8"))
+        harvest_rows = {
+            row["file"]: row for row in ann["images"]
+            if row["file"].startswith("harvest-")
+        }
+        self.assertEqual(len(harvest_rows), 12)
+        for idx in range(1, 13):
+            fname = f"harvest-{idx:02d}.jpg"
+            row = harvest_rows[fname]
+            self.assertEqual(row["split"], "train")
+            img_path = ROOT / "dataset" / "images" / "train" / fname
+            lbl_path = ROOT / "dataset" / "labels" / "train" / f"harvest-{idx:02d}.txt"
+            self.assertTrue(img_path.is_file(), f"Missing {img_path}")
+            self.assertTrue(lbl_path.is_file(), f"Missing {lbl_path}")
+            dets = [
+                Detection(
+                    (round(x1 * 1280), round(y1 * 720), round((x2 - x1) * 1280), round((y2 - y1) * 720)),
+                    0.9,
+                    "turtle",
+                )
+                for x1, y1, x2, y2 in row["boxes"]
+            ]
+            det = Mock()
+            det.detect.return_value = dets
+            vision = Vision(config, detector=det)
+            obs, _ = vision.observe(read_image(img_path), now=1.0)
+            self.assertTrue(obs.world_visible, f"{fname} missed world_visible")
+            self.assertTrue(obs.green, f"{fname} missed harvestable carcass (green/diamond)")
+            self.assertIsNotNone(obs.green_center, f"{fname} missing green_center")
+            if idx <= 8:
+                self.assertTrue(obs.carcass_diamond, f"{fname} should detect white diamond (◆)")
+        # Live-turtle frame 14-21-52 must NOT falsely trigger carcass diamond detection.
+        live_row = next(r for r in ann["images"] if Path(r["file"]).stem == "2026-11-15_14-21-52")
+        live_dets = [
+            Detection(
+                (round(x1 * 1280), round(y1 * 720), round((x2 - x1) * 1280), round((y2 - y1) * 720)),
+                0.9,
+                "turtle",
+            )
+            for x1, y1, x2, y2 in live_row["boxes"]
+        ]
+        live_img = read_image(ROOT / "dataset" / "images" / "test" / "2026-11-15_14-21-52.jpg")
+        self.assertEqual(detect_carcass_diamonds(live_img, live_dets), [])
+
+    def test_sunlit_dataset_frames_world_visible_and_no_false_carcass(self):
+        from vision import Detection, read_image
+        config = json.loads((ROOT / "config.json").read_text("utf-8"))
+        ann = json.loads((ROOT / "annotations.json").read_text("utf-8"))
+        rows = {row["file"]: row for row in ann["images"] if row["file"].startswith("sunlit-")}
+        self.assertEqual(len(rows), 4)
+        for idx in range(1, 5):
+            fname = f"sunlit-{idx:02d}.jpg"
+            row = rows[fname]
+            self.assertEqual(row["split"], "train")
+            img_path = ROOT / "dataset" / "images" / "train" / fname
+            lbl_path = ROOT / "dataset" / "labels" / "train" / f"sunlit-{idx:02d}.txt"
+            self.assertTrue(img_path.is_file(), f"Missing {img_path}")
+            self.assertTrue(lbl_path.is_file(), f"Missing {lbl_path}")
+            dets = [
+                Detection(
+                    (round(x1 * 1280), round(y1 * 720), round((x2 - x1) * 1280), round((y2 - y1) * 720)),
+                    0.9,
+                    "turtle",
+                )
+                for x1, y1, x2, y2 in row["boxes"]
+            ]
+            det = Mock()
+            det.detect.return_value = dets
+            vision = Vision(config, detector=det)
+            obs, _ = vision.observe(read_image(img_path), now=1.0)
+            self.assertTrue(obs.world_visible, f"{fname} missed world_visible")
+            self.assertFalse(obs.green, f"{fname} live turtles falsely flagged green/diamond at {obs.green_center}")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,12 @@
+C:/Users/Andromeda/Documents/archeage-turtle-bot/exit_data/yolo/images/val/exit-03.jpg
+C:/Users/Andromeda/Documents/archeage-turtle-bot/exit_data/yolo/images/val/exit-10.jpg
+C:/Users/Andromeda/Documents/archeage-turtle-bot/exit_data/yolo/images/val/2026-11-15_14-11-24.jpg
+C:/Users/Andromeda/Documents/archeage-turtle-bot/exit_data/yolo/images/val/2026-11-15_14-12-07.jpg
+C:/Users/Andromeda/Documents/archeage-turtle-bot/exit_data/yolo/images/val/2026-11-15_14-12-14.jpg
+C:/Users/Andromeda/Documents/archeage-turtle-bot/exit_data/yolo/images/val/2026-11-15_14-12-22.jpg
+C:/Users/Andromeda/Documents/archeage-turtle-bot/exit_data/yolo/images/val/beach-03.jpg
+C:/Users/Andromeda/Documents/archeage-turtle-bot/exit_data/yolo/images/val/beach-06.jpg
+C:/Users/Andromeda/Documents/archeage-turtle-bot/exit_data/yolo/images/val/dusk-08.jpg
+C:/Users/Andromeda/Documents/archeage-turtle-bot/exit_data/yolo/images/val/dusk-09.jpg
+C:/Users/Andromeda/Documents/archeage-turtle-bot/exit_data/yolo/images/val/snow-03.jpg
+C:/Users/Andromeda/Documents/archeage-turtle-bot/exit_data/yolo/images/val/snow-06.jpg

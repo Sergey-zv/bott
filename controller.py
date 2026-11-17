@@ -58,8 +58,29 @@ class Controller:
         self.enemy_hp_streak = 0
         self.no_enemy_hp_streak = 0
         self.prev_health = None
+        self.health_drop_streak = 0
         self.last_damage_at = -100.0
         self.under_attack_until = -100.0
+        self.recent_kills = []
+        self.last_attack_target = None
+        self.search_green_seen_at = -100.0
+        self.search_green_pos = None
+        self.approach_green_streak = 0
+        self.approach_walked = False
+        self.approach_last_w = 0.0
+        self.approach_last_y2 = 0.0
+        self.approach_overshoot_recovered = False
+        self.loot_last_green_pos = None
+        self.loot_last_green_at = -100.0
+        self.loot_walked = False
+        self.loot_harvest_bounces = 0
+        self.knife_open_retries = 0
+        self.exit_streak = 0
+        self.exit_cooldown_until = -100.0
+        self.next_mmb_at = -100.0
+        self.mmb_attempts = 0
+        self.attack_saw_lock = False
+        self.no_lock_streak = 0
 
     def transition(self, state, now, delay=0):
         prev_state = self.state
@@ -84,11 +105,23 @@ class Controller:
         self.loot_last_green_y = 0.0
         self.loot_overshoot_f_tried = False
         self.loot_overshoot_recovered = False
+        self.loot_last_green_pos = None
+        self.loot_last_green_at = -100.0
+        self.loot_walked = False
         self.green_confirm = 0
+        self.search_green_seen_at = -100.0
+        self.search_green_pos = None
+        self.approach_green_streak = 0
+        self.approach_walked = False
+        self.approach_last_w = 0.0
+        self.approach_last_y2 = 0.0
+        self.approach_overshoot_recovered = False
         self.scan_settle_remaining = 0
         if state == "SEARCH":
             self.engagement_id = None
             self.last_camera_turn_at = None
+            self.exit_streak = 0
+            self.mmb_attempts = 0
         if state != "ATTACK":
             self.lock_lost_since = None
             self.lock_return_frames = 0
@@ -97,8 +130,14 @@ class Controller:
             self.attack_since_close = 0.0
             self.attack_saw_enemy_hp = False
             self.no_enemy_hp_streak = 0
+            self.last_attack_target = None
+            self.attack_saw_lock = False
+            self.no_lock_streak = 0
         if state not in ("HARVEST", "HARVEST_CONFIRM", "LOOT"):
             self.harvest_attempts = 0
+            self.loot_harvest_bounces = 0
+        if state == "KNIFE_OPEN":
+            self.knife_open_retries = 0
         return Action("release")
 
     def stop(self, reason):
@@ -169,6 +208,112 @@ class Controller:
     def _is_looted(target):
         return bool(target is not None and getattr(target, "looted", False))
 
+    def _record_recent_kill(self, target, now, ttl=8.0):
+        if target is None:
+            return
+        bx, by, bw, bh = target.box
+        cx, cy = bx + bw * 0.5, by + bh * 0.5
+        for idx, (ox, oy, _, _, _) in enumerate(self.recent_kills):
+            if math.dist((cx, cy), (ox, oy)) <= 55.0:
+                self.recent_kills[idx] = (cx, cy, bw, bh, now + ttl)
+                return
+        self.recent_kills.append((cx, cy, bw, bh, now + ttl))
+
+    def _is_recently_killed(self, target, now):
+        if target is None or not self.recent_kills:
+            return False
+        bx, by, bw, bh = target.box
+        cx, cy = bx + bw * 0.5, by + bh * 0.5
+        area = max(1.0, bw * bh)
+        for ox, oy, ow, oh, expires in self.recent_kills:
+            if now >= expires:
+                continue
+            radius = max(75.0, min(ow, oh) * 0.65)
+            oarea = max(1.0, ow * oh)
+            if math.dist((cx, cy), (ox, oy)) <= radius and 0.45 <= (area / oarea) <= 2.2:
+                return True
+        return False
+
+    def _clear_combat_threat(self, obs):
+        self.last_damage_at = -100.0
+        self.under_attack_until = -100.0
+        self.health_drop_streak = 0
+        if obs.health_fraction is not None:
+            self.prev_health = obs.health_fraction
+
+    def _is_lmb_mode(self):
+        return str(self.c.get("attack_key", "R")).strip().upper() in ("LMB", "LEFT", "MOUSE_LEFT")
+
+    @staticmethod
+    def _is_camera_locked(obs):
+        return bool(getattr(obs, "camera_locked", False) or getattr(obs, "locked_marker", None) is not None)
+
+    @staticmethod
+    def _soft_reticle_for_target(obs, target):
+        soft = getattr(obs, "soft_marker", None)
+        if soft is None:
+            return None
+        if target is None:
+            return soft
+        tx, ty, tw, th = target.box
+        pad_x = max(35.0, tw * 0.25)
+        pad_y = max(35.0, th * 0.25)
+        if (tx - pad_x <= soft.x <= tx + tw + pad_x) and (ty - pad_y <= soft.y <= ty + th + pad_y):
+            return soft
+        if math.dist((soft.x, soft.y), target.center) <= max(70.0, tw * 0.65):
+            return soft
+        return None
+
+    def _try_mmb_lock(self, obs, target, now, allow_turtle_lock=False):
+        if self._is_camera_locked(obs) or now < self.next_mmb_at:
+            return None
+        has_soft = self._soft_reticle_for_target(obs, target) is not None
+        if not has_soft:
+            if not (allow_turtle_lock and self.c.get("mmb_lock_on_turtle", True) and target is not None):
+                return None
+            max_attempts = int(self.c.get("mmb_max_attempts", 10))
+            if self.mmb_attempts >= max_attempts:
+                return None
+            if (self._is_looted(target)
+                    or self._is_recently_killed(target, now)
+                    or (not obs.enemy_hp and self._green_near_target(obs, target))):
+                return None
+            width, _ = self._frame_size()
+            w_frac = target.box[2] / width
+            dx = abs(target.center[0] - width * 0.5)
+            aim_tol = width * float(self.c.get("mmb_aim_tolerance", 0.28))
+            min_w = float(self.c.get("mmb_min_width_fraction", 0.018))
+            if dx > aim_tol or w_frac < min_w:
+                return None
+        self.next_mmb_at = now + float(self.c.get("mmb_cooldown_seconds", 1.6))
+        self.mmb_attempts += 1
+        self.last_camera_turn_at = now
+        return Action("mouse_tap", "middle", 0.05)
+
+    def _target_in_attack_range(self, obs, target):
+        if target is None:
+            return False
+        width, height = self._frame_size()
+        w_frac = target.box[2] / width
+        y2_frac = (target.box[1] + target.box[3]) / height
+        attack_width = self.c.get("attack_width_fraction", self.c.get("close_width_fraction", .135))
+        min_y2 = self.c.get("attack_min_y2", 0.56)
+        require_lock = self.c.get("attack_requires_target_lock", False)
+        if self._is_lmb_mode():
+            foot_y2 = self.c.get("attack_foot_y2", 0.62)
+            return (
+                (w_frac >= attack_width and y2_frac >= min_y2)
+                or (y2_frac >= foot_y2 and w_frac >= 0.135)
+                or (obs.enemy_hp and w_frac >= 0.145 and y2_frac >= min_y2)
+                or (obs.target_lock and require_lock)
+            )
+        return (
+            (y2_frac >= min_y2 and w_frac >= 0.085)
+            or (w_frac >= attack_width and y2_frac >= min_y2 - 0.08)
+            or (obs.enemy_hp and w_frac >= attack_width * 0.80 and y2_frac >= min_y2 - 0.08)
+            or (obs.target_lock and require_lock)
+        )
+
     def _move_toward(self, point, now, allow_walk=True, cone_fraction=None, pulse=None, keep_held=True):
         width, _ = self._frame_size()
         dx, _, mdx, mdy = self._aim_delta(point)
@@ -194,9 +339,11 @@ class Controller:
         if self.state == "STOPPED":
             return Action("release")
         menu_state = self.state.startswith("KNIFE_")
-        if not menu_state and obs.health_state == "low":
+        stop_low_hp = bool(self.c.get("stop_on_low_health", False))
+        if not menu_state and stop_low_hp and obs.health_state == "low":
             return self.stop("Visible health below safe threshold")
-        world_ready = (obs.world_visible and obs.health_state in ("healthy", "hidden")
+        valid_hp = ("healthy", "hidden") if stop_low_hp else ("healthy", "low", "hidden")
+        world_ready = (obs.world_visible and obs.health_state in valid_hp
                        and not obs.equipment and not obs.knife_list)
         if not menu_state and not world_ready:
             self.stable = 0
@@ -206,10 +353,25 @@ class Controller:
                 self.lock_return_frames = 0
             if self.unknown_since is None:
                 self.unknown_since = now
-            if now - self.unknown_since > self.c["unknown_timeout"]:
+            # When the dark HP bar is clearly visible (no equipment/knife menu), a missing
+            # top compass is usually a temporary bright sky/cloud glare. Nudge the camera
+            # slightly after 1.5s to restore compass alignment instead of stalling in place.
+            hp_visible = obs.health_state in ("healthy", "low") and not obs.equipment and not obs.knife_list
+            timeout = max(float(self.c["unknown_timeout"]), 8.5) if hp_visible else float(self.c["unknown_timeout"])
+            if now - self.unknown_since > timeout:
                 return self.stop("Game screen is not positively recognized")
+            if hp_visible and (now - self.unknown_since) >= 1.5 and (now - self.last_scan) >= 1.2:
+                self.last_scan = now
+                self.last_camera_turn_at = now
+                direction = int(self.c.get("scan_direction", 1))
+                direction = direction if direction in (-1, 1) else self.last_seen_side
+                return Action("move", (240 * direction, 0))
             return Action("release")
         self.unknown_since = None
+        if self.recent_kills:
+            self.recent_kills = [entry for entry in self.recent_kills if entry[4] > now]
+        if self.state == "ATTACK" and obs.turtle is not None:
+            self.last_attack_target = obs.turtle
         if self.state == "HARVEST" and obs.busy:
             self.saw_busy = True
         # Track damaged/aggroed live enemy HP bar and player HP drops from incoming bites.
@@ -221,9 +383,24 @@ class Controller:
             self.no_enemy_hp_streak += 1
         took_damage = False
         if obs.health_fraction is not None:
-            if self.prev_health is not None and (self.prev_health - obs.health_fraction) >= 0.025:
-                took_damage = True
-            self.prev_health = obs.health_fraction
+            if self.prev_health is not None:
+                drop = self.prev_health - obs.health_fraction
+                if drop >= 0.05 or (drop >= 0.025 and (obs.enemy_hp or self.state == "ATTACK")):
+                    took_damage = True
+                    self.health_drop_streak = 0
+                    self.prev_health = obs.health_fraction
+                elif drop >= 0.025:
+                    # Guard against 1-frame grass/shadow flicker over the HP bar outside combat.
+                    self.health_drop_streak += 1
+                    if self.health_drop_streak >= 2:
+                        took_damage = True
+                        self.health_drop_streak = 0
+                        self.prev_health = obs.health_fraction
+                else:
+                    self.health_drop_streak = 0
+                    self.prev_health = obs.health_fraction
+            else:
+                self.prev_health = obs.health_fraction
         if took_damage:
             self.last_damage_at = now
             self.under_attack_until = now + 3.5
@@ -239,20 +416,35 @@ class Controller:
             if self.state != "MISSING":
                 return self.transition("MISSING", now)
             if self.confirmed(True):
-                self.transition("KNIFE_OPEN", now, 1)
-                return Action("tap", self.c["equipment_key"])
+                self.transition("KNIFE_OPEN", now, 1.0)
+                return Action("tap", self.c["equipment_key"], 0.12)
             return Action("release")
         if self.state == "MISSING":
             return self.transition("SEARCH", now)
         # Live-enemy defense override: if a damaged/aggroed turtle approaches (enemy_hp) or
         # bites us (took_damage) during SEARCH/LOOT/HARVEST_CONFIRM or an interrupted/idle
-        # HARVEST, immediately switch to ATTACK and finish it with AoE R before looting!
+        # HARVEST, immediately engage (lock + close up in LMB mode, or AoE R in R mode)!
         live_threat = (
             not self.c.get("attack_requires_target_lock", False)
             and (took_damage or self.enemy_hp_streak >= 2)
         )
         if live_threat and self.state in ("SEARCH", "LOOT", "HARVEST_CONFIRM", "HARVEST"):
             if self.state != "HARVEST" or took_damage or not obs.busy:
+                if self._is_lmb_mode():
+                    if obs.turtle is not None and not self._is_looted(obs.turtle):
+                        self.engagement_id = obs.target_id
+                        if self._target_in_attack_range(obs, obs.turtle):
+                            self.attack_started_with_green = bool(obs.green)
+                            return self.transition("ATTACK", now)
+                        return self.transition("APPROACH", now)
+                    if obs.enemy_hp:
+                        self.attack_started_with_green = bool(obs.green)
+                        self.engagement_id = obs.target_id
+                        return self.transition("ATTACK", now)
+                    self.transition("SEARCH", now)
+                    self.last_scan = now
+                    self.last_camera_turn_at = now
+                    return Action("move", (self.c["scan_step"] * self.last_seen_side, 0))
                 self.attack_started_with_green = bool(obs.green)
                 self.engagement_id = obs.target_id
                 return self.transition("ATTACK", now)
@@ -300,6 +492,7 @@ class Controller:
                 if self.confirmed(not obs.harvest):
                     self.harvests += 1
                     self.failures = 0
+                    self._record_recent_kill(obs.turtle or self.last_attack_target, now, ttl=6.0)
                     delay = 0.35 if (obs.green and obs.green_center is not None) else 0.85
                     return self.transition("SEARCH", now, delay)
                 return Action("release")
@@ -317,9 +510,15 @@ class Controller:
             # Wait the full ~4.6s animation duration before leaving HARVEST without busy so
             # we NEVER walk away (W) and cancel an active 3.8s butchering animation!
             if not obs.harvest and now - self.entered > self.c.get("harvest_no_busy_timeout", 4.6):
-                if obs.green and obs.green_center is not None:
+                if obs.green and obs.green_center is not None and self.loot_harvest_bounces < 1:
+                    self.loot_harvest_bounces += 1
                     return self.transition("LOOT", now)
-                return self.fail_target(now, "Harvest did not start")
+                if obs.green and obs.green_center is not None:
+                    self.ignore_green_until = now + 5.0
+                # Carcass already vanished or unreachable after retry -> resume hunting
+                # cleanly instead of bouncing LOOT <-> HARVEST back and forth.
+                self._record_recent_kill(obs.turtle or self.last_attack_target, now, ttl=6.0)
+                return self.transition("SEARCH", now, 0.5)
             if now - self.entered > self.c["harvest_timeout"]:
                 return self.fail_target(now, "Harvest did not complete")
             return Action("release")
@@ -327,53 +526,83 @@ class Controller:
         width, height = self._frame_size()
         target = obs.turtle
         # Already-butchered grey husks are never harvestable: if the game shows no [F]
-        # prompt on them, leave the spot instead of standing there forever waiting.
-        if self._is_looted(target) and not obs.harvest and not obs.busy:
+        # prompt on them (and no live enemy HP / active melee bite), leave instead of waiting.
+        if self._is_looted(target) and not obs.harvest and not obs.busy and not obs.enemy_hp and now >= self.under_attack_until:
             if self.state in ("APPROACH", "ATTACK"):
                 return self.transition("SEARCH", now, 0.4)
             if self.state == "LOOT" and now - self.entered > 1.6:
                 return self.transition("SEARCH", now, 0.6)
         if self.state in ("APPROACH", "ATTACK"):
+            camera_locked = self._is_camera_locked(obs)
             if target is None and obs.target_pending:
                 if now - self.entered > self.c[
                     "attack_timeout" if self.state == "ATTACK" else "approach_timeout"
                 ]:
                     return self.fail_target(now, "Target recovery timed out")
-                # During an active attack, spell VFX often briefly hide the turtle shell:
-                # keep holding R if the live enemy HP bar is visible, we JUST took a bite
-                # (< 0.95s ago — never 3.5s after a kill!), OR inside the short blind-hold
-                # window after an attack started (unless target_lock is strictly required).
+                # During an active attack, VFX/hair often briefly hide the turtle shell:
+                # keep attacking if camera is locked onto the live target, the enemy HP bar is
+                # visible, we JUST took a bite (< 0.95s ago), OR inside the brief blind window.
                 active_bite = (now - self.last_damage_at) < 0.95
                 in_active_vfx = (
                     self.state == "ATTACK"
                     and not self.c.get("attack_requires_target_lock", False)
                     and (
-                        obs.enemy_hp
+                        camera_locked
+                        or obs.enemy_hp
                         or active_bite
                         or (self.attack_held > 0
                             and now - self.last_target_seen < self.c.get("attack_blind_hold_seconds", 0.45))
                     )
                 )
-                if not in_active_vfx:
+                min_early = self.c.get("min_attack_before_loot_seconds", 1.0)
+                kill_ready = (
+                    self.state == "ATTACK"
+                    and not camera_locked
+                    and ((obs.harvest and not obs.enemy_hp and not active_bite)
+                         or self.attack_held >= min_early)
+                )
+                approach_recover_ready = (
+                    self.state == "APPROACH"
+                    and self.approach_walked
+                    and (self.approach_last_w >= 0.085 or self.approach_last_y2 >= 0.50)
+                    and not self.approach_overshoot_recovered
+                    and (now - self.last_target_seen) >= 0.45
+                )
+                approach_locked_walk = (
+                    self.state == "APPROACH"
+                    and camera_locked
+                    and self.approach_last_w < 0.14
+                    and (now - self.last_target_seen) < 0.90
+                )
+                if not in_active_vfx and not kill_ready and not approach_recover_ready and not approach_locked_walk:
                     if self.state == "ATTACK":
                         self.lock_lost_since = now if self.lock_lost_since is None else self.lock_lost_since
                         self.lock_return_frames = 0
                     return Action("release")
             if target is not None and obs.target_id != self.engagement_id:
                 if self.state == "APPROACH" and (
+                    camera_locked
+                    or (self.approach_walked and abs(target.center[0] - width * 0.5) <= width * 0.28)
+                ):
+                    # Walking forward or camera-locked bumped tracker ID -> seamlessly keep target.
+                    self.engagement_id = obs.target_id
+                    self.last_target_seen = now
+                    self.mmb_attempts = 0
+                elif self.state == "APPROACH" and (
                     self.engagement_id is None
                     or (self.last_camera_turn_at is not None and now - self.last_camera_turn_at <= 2.2)
                 ):
                     # Camera turn caused TargetSelector to re-acquire the same approach target.
                     self.engagement_id = obs.target_id
                     self.last_target_seen = now
+                    self.mmb_attempts = 0
                     return Action("release")
                 if (self.state == "ATTACK"
-                        and (self.attack_held > 0 or obs.enemy_hp or now < self.under_attack_until)
+                        and (self.attack_held > 0 or obs.enemy_hp or camera_locked or now < self.under_attack_until)
                         and not self.c.get("attack_requires_target_lock", False)
-                        and (obs.enemy_hp or now < self.under_attack_until
+                        and (obs.enemy_hp or camera_locked or now < self.under_attack_until
                              or abs(target.center[0] - width * 0.5) <= width * self.c.get("attack_aim_tolerance", .26))):
-                    # Spell VFX caused TargetSelector to re-acquire the same live turtle in front of us.
+                    # Spell VFX or camera lock caused TargetSelector to re-acquire the same live turtle.
                     self.engagement_id = obs.target_id
                     self.last_target_seen = now
                 else:
@@ -381,24 +610,57 @@ class Controller:
 
         if self.state == "SEARCH":
             # Dead turtle with green sparkle already visible (and no live enemy bar): prioritize
-            # walking straight to loot & butcher it instead of spinning away or re-attacking a corpse.
-            if not obs.enemy_hp and now >= self.ignore_green_until and obs.green and obs.green_center is not None:
-                self.green_confirm += 1
-                self.last_scan = now
-                self.scan_settle_remaining = 0
-                if self.green_confirm >= 2:
-                    return self.transition("LOOT", now)
-                return Action("release")
+            # walking straight to loot & butcher it — UNLESS a live targetable turtle is right in
+            # front of us (with ⊙ soft reticle, or a clear centered live turtle before green_confirm).
+            live_target_front = (
+                target is not None
+                and not self._is_looted(target)
+                and not self._is_recently_killed(target, now)
+                and not self._green_near_target(obs, target)
+            )
+            prefer_live_over_green = (
+                live_target_front
+                and self._soft_reticle_for_target(obs, target) is not None
+            )
+            if not obs.enemy_hp and not prefer_live_over_green and now >= self.ignore_green_until:
+                if obs.green and obs.green_center is not None:
+                    green_pos = obs.green_center
+                    self.green_confirm += 1
+                    self.search_green_seen_at = now
+                    self.search_green_pos = green_pos
+                    self.last_scan = now
+                    self.scan_settle_remaining = 0
+                    if self.green_confirm >= 2:
+                        self.transition("LOOT", now)
+                        self.loot_last_green_pos = green_pos
+                        self.loot_last_green_at = now
+                        return Action("release")
+                    if abs(green_pos[0] - width * 0.5) > width * 0.16:
+                        _, _, mdx, _ = self._aim_delta(green_pos)
+                        if mdx:
+                            self.last_camera_turn_at = now
+                            return Action("move", (mdx, 0))
+                    return Action("release")
+                if self.green_confirm > 0 and (now - self.search_green_seen_at) <= 1.10:
+                    # Bridge sparkle pulse-off during 360 scan (~4 frames at 4.5 FPS) so a flickering
+                    # carcass never gets skipped or overridden by a live turtle!
+                    self.last_scan = now
+                    self.stable = 0
+                    self.previous_target = None
+                    return Action("release")
             self.green_confirm = 0
+            self.search_green_pos = None
             if obs.target_pending and obs.target_missing_for < 0.45:
                 self.stable = 0
                 self.previous_target = None
                 return Action("release")
-            if self._is_looted(target):
-                # Skip grey butchered husks entirely: keep sweeping for another turtle.
+            if (self._is_looted(target) and not obs.enemy_hp and now >= self.under_attack_until) or (
+                    not obs.enemy_hp and self._is_recently_killed(target, now)):
+                # Skip grey butchered husks and stationary freshly-killed corpses instead of re-attacking them.
                 self.stable = 0
                 self.previous_target = None
             elif target:
+                self.exit_streak = 0
                 center = target.center
                 self.last_seen_side = -1 if center[0] < width * 0.5 else 1
                 same = (self.previous_target is not None and
@@ -410,11 +672,49 @@ class Controller:
                 self.scan_settle_remaining = 0
                 self.previous_target = center
                 self.engagement_id = obs.target_id
+                fast_turtle_lock = (
+                    self.c.get("mmb_lock_on_turtle", True)
+                    and target.score >= 0.85
+                    and abs(center[0] - width * 0.5) <= width * 0.22
+                    and not self._green_near_target(obs, target)
+                )
+                if ((not self._is_camera_locked(obs)
+                     and self._soft_reticle_for_target(obs, target) is not None)
+                        or fast_turtle_lock):
+                    self.transition("APPROACH", now)
+                    self.engagement_id = obs.target_id
+                    mmb_act = self._try_mmb_lock(obs, target, now, allow_turtle_lock=fast_turtle_lock)
+                    if mmb_act is not None:
+                        return mmb_act
+                    return Action("release")
                 if self.stable >= self.c["stable_frames"]:
-                    return self.transition("APPROACH", now)
+                    self.transition("APPROACH", now)
+                    self.engagement_id = obs.target_id
+                    mmb_act = self._try_mmb_lock(obs, target, now, allow_turtle_lock=True)
+                    if mmb_act is not None:
+                        return mmb_act
+                    return Action("release")
                 return Action("release")
             self.stable = 0
             self.previous_target = None
+            if getattr(obs, "exit_close", False):
+                exit_cfg = self.c.get("exit_guard") or {}
+                need = int(exit_cfg.get("confirm_frames", 2))
+                self.exit_streak += 1
+                if self.exit_streak >= need and now >= self.exit_cooldown_until:
+                    self.exit_streak = 0
+                    self.exit_cooldown_until = now + float(exit_cfg.get("cooldown_seconds", 3.0))
+                    self.last_scan = now
+                    self.last_camera_turn_at = now
+                    self.scan_settle_remaining = int(self.c.get("scan_settle_frames", 1))
+                    fixed_dir = int(self.c.get("scan_direction", 0))
+                    direction = fixed_dir if fixed_dir in (-1, 1) else self.last_seen_side
+                    turn_step = int(exit_cfg.get("turn_step", 720))
+                    return Action("move", (turn_step * direction, 0))
+                if now >= self.exit_cooldown_until:
+                    return Action("release")
+            else:
+                self.exit_streak = 0
             if self.scan_settle_remaining > 0:
                 # Hold the camera still for a clean unblurred frame after each scan turn.
                 self.scan_settle_remaining -= 1
@@ -431,39 +731,66 @@ class Controller:
         if self.state == "APPROACH":
             if now - self.entered > self.c["approach_timeout"]:
                 return self.fail_target(now, "Cannot approach a target")
+            if obs.harvest and not obs.enemy_hp and now >= self.under_attack_until:
+                return self.transition("HARVEST_CONFIRM", now)
+            camera_locked = self._is_camera_locked(obs)
             if not target:
+                if not camera_locked and getattr(obs, "soft_marker", None) is not None:
+                    mmb_act = self._try_mmb_lock(obs, None, now)
+                    if mmb_act is not None:
+                        return mmb_act
+                if camera_locked and self.approach_last_w >= self.c.get("attack_width_fraction", 0.165) and self.approach_last_y2 >= self.c.get("attack_min_y2", 0.50):
+                    return self.transition("ATTACK", now)
+                if (camera_locked and self.approach_last_w < 0.14
+                        and (now - self.last_target_seen) < 2.20):
+                    self.approach_walked = True
+                    return Action(
+                        "hold",
+                        self.c["forward_key"],
+                        float(self.c.get("approach_close_pulse", 0.14)),
+                        keep_held=False,
+                    )
+                if (self.approach_walked
+                        and (self.approach_last_w >= 0.085 or self.approach_last_y2 >= 0.50)
+                        and not self.approach_overshoot_recovered
+                        and (now - self.last_target_seen) >= 0.45):
+                    self.approach_overshoot_recovered = True
+                    self.last_target_seen = now
+                    return Action("hold", self.c.get("backward_key", "S"), 0.22, keep_held=False)
                 # Grace window measured from when the target was last seen, not state entry.
                 if now - self.last_target_seen < self.c.get("approach_grace_seconds", 1.5):
                     return Action("release")
                 return self.fail_target(now, "Target lost")
             self.last_target_seen = now
+            self.approach_overshoot_recovered = False
             self.last_seen_side = -1 if target.center[0] < width * 0.5 else 1
-            # If the approached turtle turns out to be a dead glowing carcass (no enemy HP bar),
-            # go straight to LOOT instead of wasting R attacking a corpse.
-            if not obs.enemy_hp and self._green_near_target(obs, target):
-                self.green_confirm += 1
-                if self.green_confirm >= 2:
-                    return self.transition("LOOT", now)
+            # If the approached turtle turns out to be a dead glowing carcass — or we spot a
+            # harvestable glowing carcass along the way (no live enemy HP) — go straight to LOOT!
+            if (not obs.enemy_hp and not camera_locked and now >= self.ignore_green_until
+                    and obs.green and obs.green_center is not None
+                    and (self._green_near_target(obs, target)
+                         or obs.green_center[1] / height >= 0.42)):
+                green_pos = obs.green_center
+                self.approach_green_streak += 1
+                if self.approach_green_streak >= 2:
+                    self.transition("LOOT", now)
+                    self.loot_last_green_pos = green_pos
+                    self.loot_last_green_at = now
+                    return Action("release")
                 return Action("release")
-            self.green_confirm = 0
-            attack_width = self.c.get("attack_width_fraction", self.c.get("close_width_fraction", .135))
-            min_y2 = self.c.get("attack_min_y2", 0.64)
+            self.approach_green_streak = 0
+            if not obs.enemy_hp and not camera_locked and self._is_recently_killed(target, now):
+                return self.transition("SEARCH", now, 0.2)
             attack_aim_tol = width * self.c.get("attack_aim_tolerance", .26)
             require_lock = self.c.get("attack_requires_target_lock", False)
             dx = target.center[0] - width * 0.5
             w_frac = target.box[2] / width
             y2_frac = (target.box[1] + target.box[3]) / height
-            # Ground-distance gate (y2_frac): wide sideways turtles far up the beach
-            # (y2 = 0.35..0.50) MUST keep walking closer with W until their feet enter
-            # the player's AoE magic ring (y2 >= 0.64, or y2 >= 0.60 when w >= 0.135).
-            in_range = (
-                (y2_frac >= min_y2 and w_frac >= 0.09)
-                or (w_frac >= attack_width and y2_frac >= min_y2 - 0.04)
-                or (obs.enemy_hp and w_frac >= attack_width * 0.85 and y2_frac >= min_y2 - 0.06)
-                or (obs.target_lock and require_lock)
-            )
+            self.approach_last_w = w_frac
+            self.approach_last_y2 = y2_frac
+            in_range = self._target_in_attack_range(obs, target)
             if in_range:
-                if abs(dx) <= attack_aim_tol or (obs.target_lock and require_lock):
+                if camera_locked or abs(dx) <= attack_aim_tol or (obs.target_lock and require_lock):
                     if not require_lock or self.confirmed(obs.target_lock):
                         self.attack_started_with_green = self._green_near_target(obs, target)
                         return self.transition("ATTACK", now)
@@ -475,75 +802,155 @@ class Controller:
                 # Already within attack distance, just off to the edge: stop walking forward
                 # and turn the camera briskly onto the turtle so we never run past it.
                 return self._move_toward(target.center, now, allow_walk=False)
-            return self._move_toward(target.center, now, allow_walk=True)
+            # Lock the in-game camera onto the turtle with MMB while approaching (or when
+            # the ⊙ reticle appears), without blocking ATTACK once already in melee range!
+            mmb_act = self._try_mmb_lock(obs, target, now, allow_turtle_lock=True)
+            if mmb_act is not None:
+                return mmb_act
+            if camera_locked:
+                # Camera is locked onto the turtle: walk straight forward with W without
+                # sending mouse turns that would fight the in-game target lock.
+                if w_frac < 0.115 and y2_frac < 0.50:
+                    act = Action("hold", self.c["forward_key"], self.c["approach_pulse"], keep_held=True)
+                else:
+                    close_pulse = float(self.c.get("approach_close_pulse", 0.14))
+                    act = Action("hold", self.c["forward_key"], close_pulse, keep_held=False)
+            elif w_frac < 0.095 and y2_frac < 0.50:
+                act = self._move_toward(target.center, now, allow_walk=True)
+            else:
+                # Medium/close approach braking zone: discrete non-held steps so slow YOLO
+                # inference (~400ms) never sprints straight past the turtle!
+                close_pulse = float(self.c.get("approach_close_pulse", 0.14))
+                act = self._move_toward(target.center, now, allow_walk=True, pulse=close_pulse, keep_held=False)
+            if act.kind == "hold" and act.value == self.c["forward_key"]:
+                self.approach_walked = True
+            return act
 
         if self.state == "ATTACK":
             if now - self.entered > self.c["attack_timeout"]:
                 return self.fail_target(now, "Attack timed out")
+            camera_locked = self._is_camera_locked(obs)
+            if camera_locked:
+                self.attack_saw_lock = True
+                self.no_lock_streak = 0
+            else:
+                self.no_lock_streak += 1
             if obs.enemy_hp:
                 self.attack_saw_enemy_hp = True
             min_early = self.c.get("min_attack_before_loot_seconds", 1.0)
             kill_hold = self.c.get("kill_hold_seconds", 2.5)
             # Only treat incoming bites as an active melee threat for 0.95s after the actual
-            # hit — never keep shooting empty air for 3.5s after the turtle already died!
+            # hit — never keep attacking empty air for 3.5s after the turtle already died!
             active_bite = (now - self.last_damage_at) < 0.95
+            kill_target = target or self.last_attack_target
             # If the [F] butcher prompt already popped up with no live enemy fighting us,
-            # the turtle in front of us is definitely dead -> stop casting R and harvest!
-            if (self.attack_held >= min_early and obs.harvest
-                    and not obs.enemy_hp and not active_bite):
-                self.under_attack_until = -100.0
+            # the turtle in front of us is definitely dead -> stop attacking and harvest!
+            if obs.harvest and not obs.enemy_hp and not active_bite:
+                self._record_recent_kill(kill_target, now)
+                self._clear_combat_threat(obs)
                 return self.transition("HARVEST_CONFIRM", now)
+            # Kill confirmation #0: camera lock detached automatically on victory!
+            if (self.attack_held >= min_early and self.attack_saw_lock
+                    and not camera_locked and self.no_lock_streak >= 3
+                    and not obs.enemy_hp and not active_bite):
+                green_pos = obs.green_center if (obs.green and obs.green_center is not None) else None
+                self._record_recent_kill(kill_target, now)
+                self._clear_combat_threat(obs)
+                self.transition("LOOT", now)
+                if green_pos is not None:
+                    self.loot_last_green_pos = green_pos
+                    self.loot_last_green_at = now
+                return Action("release")
             # Kill confirmation #1: we saw the live enemy's red HP bar during this fight and
-            # now it has vanished for 3 consecutive frames -> turtle is dead, stop casting R!
+            # now it has vanished for 3 consecutive frames -> turtle is dead, stop attacking!
             if (self.attack_held >= min_early and self.attack_saw_enemy_hp
                     and not obs.enemy_hp and self.no_enemy_hp_streak >= 3
                     and not active_bite):
-                self.under_attack_until = -100.0
-                return self.transition("LOOT", now)
+                green_pos = obs.green_center if (obs.green and obs.green_center is not None) else None
+                self._record_recent_kill(kill_target, now)
+                self._clear_combat_threat(obs)
+                self.transition("LOOT", now)
+                if green_pos is not None:
+                    self.loot_last_green_pos = green_pos
+                    self.loot_last_green_at = now
+                return Action("release")
             # Kill confirmation #2: live enemy HP bar is gone and fresh green carcass glow appears!
             enemy_clear = (not obs.enemy_hp and not active_bite
                            and (self.no_enemy_hp_streak >= 2 or self.attack_held >= kill_hold))
-            if (self.attack_held >= min_early and enemy_clear
-                    and obs.green and obs.green_center is not None
-                    and ((not self.attack_started_with_green or self.attack_saw_enemy_hp)
-                         and (target is None or self._green_near_target(obs, target)))):
-                self.under_attack_until = -100.0
-                return self.transition("LOOT", now)
-            if target is not None or obs.enemy_hp or active_bite:
+            green_on_kill = (
+                obs.green and obs.green_center is not None
+                and (target is None
+                     or self._green_near_target(obs, target)
+                     or (obs.green_center[1] / height >= 0.48
+                         and abs(obs.green_center[0] / width - 0.5) <= 0.30))
+            )
+            if (self.attack_held >= min_early and enemy_clear and green_on_kill
+                    and (not self.attack_started_with_green or self.attack_saw_enemy_hp)):
+                green_pos = obs.green_center
+                self._record_recent_kill(kill_target, now)
+                self._clear_combat_threat(obs)
+                self.transition("LOOT", now)
+                self.loot_last_green_pos = green_pos
+                self.loot_last_green_at = now
+                return Action("release")
+            if target is not None or obs.enemy_hp or active_bite or camera_locked:
                 self.last_target_seen = now
+            # Opportunistic MMB lock if soft reticle appears after entering close range.
+            mmb_act = self._try_mmb_lock(obs, target, now)
+            if mmb_act is not None:
+                return mmb_act
+            lmb_mode = self._is_lmb_mode()
+            lmb_press = float(self.c.get("lmb_press_seconds", 0.045))
+            lmb_interval = float(self.c.get("lmb_interval_seconds", 0.22))
+            lmb_step_time = max(lmb_press, lmb_interval)
             if target is None:
-                # Live enemy HP bar visible OR we just took a melee bite (< 0.95s ago): keep
-                # holding AoE R (Взрыв маны) to finish off the approaching damaged turtle!
-                if (obs.enemy_hp or active_bite) and not self.c.get("attack_requires_target_lock", False):
+                if (obs.enemy_hp or active_bite or camera_locked) and not self.c.get("attack_requires_target_lock", False):
+                    if lmb_mode:
+                        if not camera_locked and obs.enemy_hp_center is not None and abs(obs.enemy_hp_center[0] - width * 0.5) > width * 0.16:
+                            _, _, mdx, _ = self._aim_delta(obs.enemy_hp_center)
+                            if mdx:
+                                self.last_camera_turn_at = now
+                                return Action("move", (mdx, 0))
+                        self.attack_held += lmb_step_time
+                        self.attack_since_close += lmb_step_time
+                        self.next_at = now + lmb_interval
+                        return Action("mouse_tap", "left", lmb_press)
                     anchor = obs.enemy_hp_center if obs.enemy_hp else None
                     steer = (self._steer_delta(anchor)
-                             if anchor is not None and abs(anchor[0] - width * 0.5) > width * 0.14 else None)
+                             if not camera_locked and anchor is not None and abs(anchor[0] - width * 0.5) > width * 0.14 else None)
                     duration = self.c["attack_pulse"]
                     self.attack_held += duration
                     self.attack_since_close += duration
                     if steer is not None:
                         self.last_camera_turn_at = now
                     return Action("hold", self.c["attack_key"], duration, steer=steer, keep_held=True)
-                # Keep holding R ONLY through a very brief VFX flicker (default 0.45s),
-                # never spraying R into empty air after the turtle has died and vanished!
                 blind_window = self.c.get("attack_blind_hold_seconds", 0.45)
                 remaining = kill_hold - self.attack_held
                 if (self.attack_held > 0 and remaining > 0
                         and not self.c.get("attack_requires_target_lock", False)
                         and now - self.last_target_seen < blind_window):
+                    if lmb_mode:
+                        self.attack_held += lmb_step_time
+                        self.attack_since_close += lmb_step_time
+                        self.next_at = now + lmb_interval
+                        return Action("mouse_tap", "left", lmb_press)
                     duration = min(self.c["attack_pulse"], remaining)
                     self.attack_held += duration
                     self.attack_since_close += duration
                     keep_held = (remaining - duration) > 0.01
                     return Action("hold", self.c["attack_key"], duration, keep_held=keep_held)
-                # Once we already attacked >= min_early (1.0s) and there is NO turtle, NO enemy HP,
-                # and NO fresh bite past blind_window -> turtle is dead/gone: stop immediately and LOOT!
                 if self.attack_held >= min_early and (
                     (obs.green and obs.green_center is not None)
                     or self.c.get("loot_after_attack", True)
                 ):
-                    self.under_attack_until = -100.0
-                    return self.transition("LOOT", now)
+                    green_pos = obs.green_center if (obs.green and obs.green_center is not None) else None
+                    self._record_recent_kill(kill_target, now)
+                    self._clear_combat_threat(obs)
+                    self.transition("LOOT", now)
+                    if green_pos is not None:
+                        self.loot_last_green_pos = green_pos
+                        self.loot_last_green_at = now
+                    return Action("release")
                 if now - self.last_target_seen < self.c.get("attack_grace_seconds", 2.0):
                     return Action("release")
                 return self.fail_target(now, "Target lost during attack")
@@ -562,35 +969,63 @@ class Controller:
                     self.lock_lost_since = None
                     self.lock_return_frames = 0
             max_drift = self.c.get("attack_max_drift", .42)
-            if abs(target.center[0] / width - .5) > max_drift and not obs.enemy_hp and now >= self.under_attack_until:
+            drift = abs(target.center[0] / width - .5)
+            if not camera_locked and drift > max_drift and not obs.enemy_hp and now >= self.under_attack_until:
+                if self.attack_saw_enemy_hp and drift <= 0.47:
+                    return self._move_toward(target.center, now, allow_walk=False)
                 return self.fail_target(now, "Target moved out of aim")
             remaining = kill_hold - self.attack_held
-            # If the live enemy HP bar is STILL visible or we're actively being bitten right now,
-            # keep holding R past kill_hold_seconds until the turtle actually dies!
-            if remaining <= 0 and not obs.enemy_hp and not active_bite:
-                self.under_attack_until = -100.0
+            live_fight = obs.enemy_hp or active_bite or camera_locked
+            if remaining <= 0 and not live_fight:
+                self._record_recent_kill(kill_target, now)
+                self._clear_combat_threat(obs)
                 if obs.green and obs.green_center is not None:
-                    return self.transition("LOOT", now)
+                    green_pos = obs.green_center
+                    self.transition("LOOT", now)
+                    self.loot_last_green_pos = green_pos
+                    self.loot_last_green_at = now
+                    return Action("release")
                 loot_stop_w = self.c.get("loot_stop_width_fraction", 0.20)
                 if self.c.get("loot_after_attack", True) and target.box[2] / width < loot_stop_w:
                     return self.transition("LOOT", now)
                 return self.transition("SEARCH", now, .5)
             dx = target.center[0] - width * 0.5
-            # R does not require pixel-perfect aim: only steer gently if target drifts off-center.
-            steer = self._steer_delta(target.center) if abs(dx) > width * 0.11 else None
-            # Close distance immediately if the turtle is clearly outside magic AoE radius
-            # (either too small OR too high up the beach — e.g. wide sideways turtle 4-5m away!),
-            # unless we are actively being bitten in melee right now.
+            steer = None if camera_locked else (self._steer_delta(target.center) if abs(dx) > width * 0.11 else None)
+            w_frac = target.box[2] / width
+            y2_frac = (target.box[1] + target.box[3]) / height
+            if lmb_mode:
+                attack_width = self.c.get("attack_width_fraction", 0.165)
+                min_y2 = self.c.get("attack_min_y2", 0.50)
+                foot_y2 = self.c.get("attack_foot_y2", 0.62)
+                too_far = (y2_frac < min_y2) or (w_frac < attack_width * 0.85 and y2_frac < foot_y2)
+                if too_far and not active_bite:
+                    if camera_locked:
+                        close_pulse = float(self.c.get("approach_close_pulse", 0.14))
+                        return Action("hold", self.c["forward_key"], close_pulse, keep_held=False)
+                    return self._move_toward(target.center, now, allow_walk=True)
+                close_width = self.c.get("close_width_fraction", 0.20)
+                close_interval = self.c.get("attack_close_interval", 0.55)
+                if (close_interval > 0 and self.attack_since_close >= close_interval
+                        and not obs.enemy_hp
+                        and w_frac < close_width and y2_frac < foot_y2
+                        and (camera_locked or abs(dx) <= width * 0.22)):
+                    self.attack_since_close = 0.0
+                    if steer is not None:
+                        self.last_camera_turn_at = now
+                    step_dur = min(0.3, float(self.c.get("attack_close_step", 0.24)))
+                    return Action("hold", self.c["forward_key"], step_dur, steer=steer, keep_held=False)
+                if not camera_locked and abs(dx) > width * 0.14:
+                    return self._move_toward(target.center, now, allow_walk=False)
+                self.attack_held += lmb_step_time
+                self.attack_since_close += lmb_step_time
+                self.next_at = now + lmb_interval
+                return Action("mouse_tap", "left", lmb_press)
             min_cast_width = self.c.get("attack_width_fraction", 0.135) * 0.85
             min_y2 = self.c.get("attack_min_y2", 0.64)
             attack_y = self.c.get("attack_y_fraction", 0.60)
-            w_frac = target.box[2] / width
-            y2_frac = (target.box[1] + target.box[3]) / height
             too_far = (y2_frac < min_y2 - 0.08) or (w_frac < min_cast_width and y2_frac < min_y2)
             if too_far and now >= self.under_attack_until:
                 return self._move_toward(target.center, now, allow_walk=True)
-            # Attack-and-close: if we are at medium range (especially when magic hasn't
-            # triggered enemy_hp yet), step briskly closer with W without ever walking past it.
             close_width = self.c.get("close_width_fraction", .165)
             close_interval = self.c.get("attack_close_interval", 0.80)
             if (close_interval > 0 and self.attack_since_close >= close_interval
@@ -602,7 +1037,6 @@ class Controller:
                     self.last_camera_turn_at = now
                 step_dur = min(0.3, float(self.c.get("attack_close_step", 0.30)))
                 return Action("hold", self.c["forward_key"], step_dur, steer=steer, keep_held=False)
-            live_fight = obs.enemy_hp or active_bite
             duration = self.c["attack_pulse"] if live_fight else min(self.c["attack_pulse"], remaining)
             self.attack_held += duration
             self.attack_since_close += duration
@@ -618,6 +1052,24 @@ class Controller:
                 return self.fail_target(now, "Carcass could not be reached")
             if obs.busy or obs.harvest:
                 return Action("release")
+            live_target = (
+                target is not None
+                and not self._is_looted(target)
+                and not self._is_recently_killed(target, now)
+                and not self._green_near_target(obs, target)
+            )
+            if live_target and (
+                self._soft_reticle_for_target(obs, target) is not None
+                or self.loot_harvest_bounces >= 1
+            ):
+                if self.loot_harvest_bounces >= 1:
+                    self.ignore_green_until = now + 5.0
+                self.transition("APPROACH", now)
+                self.engagement_id = obs.target_id
+                mmb_act = self._try_mmb_lock(obs, target, now, allow_turtle_lock=True)
+                if mmb_act is not None:
+                    return mmb_act
+                return Action("release")
             loot_cone = self.c.get("loot_steer_cone_fraction", 0.14)
             if obs.green and obs.green_center is not None:
                 self.loot_last_seen = now
@@ -625,15 +1077,16 @@ class Controller:
                 self.loot_scan_counts = 0
                 self.scan_settle_remaining = 0
                 gx, gy = obs.green_center
+                self.loot_last_green_pos = (gx, gy)
+                self.loot_last_green_at = now
                 gy_frac = gy / height
                 self.loot_last_green_y = gy_frac
-                stop_y = float(self.c.get("loot_stop_y_fraction", 0.65))
-                slow_y = float(self.c.get("loot_slow_y_fraction", 0.54))
+                stop_y = float(self.c.get("loot_stop_y_fraction", 0.59))
+                slow_y = float(self.c.get("loot_slow_y_fraction", 0.44))
                 if gy_frac >= stop_y:
                     # Carcass sparkle is right at our feet: align horizontally first, never
-                    # sprint past it. If returning from a timed-out HARVEST, take ONE small
-                    # nudge closer before trying F; once we press F, immediately transition
-                    # to HARVEST so we NEVER cancel a running 3.8s animation with W or a 2nd F!
+                    # sprint past it. If we already stepped onto/past it (gy >= 0.80, or
+                    # returning from a timed-out HARVEST with gy >= 0.78), step back with S!
                     _, _, mdx, _ = self._aim_delta((gx, gy))
                     if mdx:
                         self.last_camera_turn_at = now
@@ -655,34 +1108,47 @@ class Controller:
                         self.loot_needs_nudge = False
                         self.loot_nudges += 1
                         self.loot_arrived_since = now
-                        return Action("hold", self.c["forward_key"], 0.14, keep_held=False)
+                        if gy_frac >= 0.78:
+                            return Action("hold", self.c.get("backward_key", "S"), 0.16, keep_held=False)
+                        return Action("hold", self.c["forward_key"], 0.08, keep_held=False)
+                    if gy_frac >= 0.80 and not self.loot_overshoot_recovered:
+                        self.loot_overshoot_recovered = True
+                        self.loot_arrived_since = now
+                        return Action("hold", self.c.get("backward_key", "S"), 0.16, keep_held=False)
                     if self.loot_arrived_since is None:
                         self.loot_arrived_since = now
                         self.loot_last_nudge = now
                         self.loot_last_f = now
                         return Action("release")
-                    if now - self.loot_arrived_since >= 0.45:
+                    if now - self.loot_arrived_since >= float(self.c.get("loot_arrived_settle_seconds", 0.20)):
                         self.saw_busy = False
                         self.transition("HARVEST", now, 0.5)
                         return Action("tap", self.c["harvest_key"], 0.10)
                     return Action("release")
                 self.loot_arrived_since = None
                 if gy_frac < slow_y:
-                    # Walking to a distinct next carcass: grant fresh F taps, nudges, and overshoot recovery.
+                    # Far carcass (gy < 0.44): run briskly with keep_held=True so the bot
+                    # closes the gap quickly, then brake smoothly once gy reaches slow_y!
                     self.loot_f_taps = 0
                     self.loot_nudges = 0
                     self.loot_needs_nudge = False
                     self.loot_overshoot_f_tried = False
                     self.loot_overshoot_recovered = False
-                    act = self._move_toward((gx, gy), now, allow_walk=True, cone_fraction=loot_cone)
+                    approach_pulse = float(self.c.get("loot_approach_pulse", 0.24))
+                    act = self._move_toward(
+                        (gx, gy), now, allow_walk=True, cone_fraction=loot_cone,
+                        pulse=approach_pulse, keep_held=True,
+                    )
                 else:
-                    # Controlled braking zone (0.54..0.65): short discrete steps (keep_held=False)
+                    # Controlled braking zone (0.44..0.59): short discrete steps (keep_held=False)
                     # so momentum NEVER carries the character straight over and past the carcass!
-                    slow_pulse = float(self.c.get("loot_slow_pulse", 0.13))
+                    slow_pulse = float(self.c.get("loot_slow_pulse", 0.11))
                     act = self._move_toward(
                         (gx, gy), now, allow_walk=True, cone_fraction=loot_cone,
                         pulse=slow_pulse, keep_held=False,
                     )
+                if act.kind == "hold" and act.value == self.c["forward_key"]:
+                    self.loot_walked = True
                 # Static-UI safeguard: a real 3D carcass shifts horizontally when the camera
                 # rotates. If green_center stays frozen (<15 px) across 4 big camera turns,
                 # it is fixed 2D HUD text (e.g. chat) — bail out to SEARCH instead of spinning!
@@ -700,6 +1166,23 @@ class Controller:
                     self.loot_static_turns = 0
                     self.loot_turn_green_pos = None
                 return act
+            # Bridge a sparkle pulse-off while turning/walking from mid/far range so we never
+            # drop the carcass, re-enter 360 spinning, or turn onto a distant living turtle.
+            stop_y = float(self.c.get("loot_stop_y_fraction", 0.59))
+            slow_y = float(self.c.get("loot_slow_y_fraction", 0.45))
+            if (self.loot_scan_counts == 0 and self.loot_last_green_pos is not None
+                    and self.loot_last_green_y < min(stop_y, 0.56)
+                    and (now - self.loot_last_green_at) <= 1.10):
+                self.loot_last_seen = now
+                bridge_pulse = float(self.c.get("loot_slow_pulse", 0.10))
+                act_bridge = self._move_toward(
+                    self.loot_last_green_pos, now,
+                    allow_walk=(self.loot_last_green_y < slow_y),
+                    cone_fraction=loot_cone, pulse=bridge_pulse, keep_held=False,
+                )
+                if act_bridge.kind == "hold" and act_bridge.value == self.c["forward_key"]:
+                    self.loot_walked = True
+                return act_bridge
             # When the green sparkle pulses off momentarily (and we have not started the
             # 360-degree post-kill green sweep yet), fall back to a visible carcass box
             # right in front of us unless we are sweeping around for loot.
@@ -730,16 +1213,26 @@ class Controller:
                 # If we just finished killing and no green sparkle appeared in front after
                 # loot_search_delay_seconds, do NOT chase a distant living turtle — fall
                 # through to the 360-degree green-sparkle sweep!
-                if not self.loot_from_kill:
+                near_tracked_carcass = (
+                    self.loot_last_green_pos is None
+                    or math.dist(target.center, self.loot_last_green_pos) <= 140.0
+                )
+                if not self.loot_from_kill and near_tracked_carcass:
                     self.loot_last_seen = now
                     self.loot_arrived_since = None
-                    return self._move_toward(target.center, now, allow_walk=True, cone_fraction=loot_cone)
-            # Overshoot recovery: if we were just walking right onto a close glowing carcass
+                    far_box = (target.center[1] / height) < float(self.c.get("loot_slow_y_fraction", 0.44))
+                    pulse = float(self.c.get("loot_approach_pulse", 0.24)) if far_box else float(self.c.get("loot_slow_pulse", 0.11))
+                    return self._move_toward(
+                        target.center, now, allow_walk=True, cone_fraction=loot_cone,
+                        pulse=pulse, keep_held=far_box,
+                    )
+            # Overshoot recovery: if we were walking right onto a close glowing carcass
             # (gy >= 0.56) and it vanished (character stepped onto/past the shell, hiding the
             # sparkle beneath our body or behind our boots), first probe F once (which either
             # starts harvesting or pops up the "Требуется: Охотничий нож." system toast!) and
             # if still not harvesting, take ONE short step back with S to bring it back in view!
-            if (self.loot_scan_counts == 0 and self.loot_last_green_y >= 0.56
+            if (self.loot_scan_counts == 0 and self.loot_walked
+                    and self.loot_last_green_y >= 0.56
                     and (now - self.loot_last_seen) >= 0.35):
                 if not self.loot_overshoot_f_tried:
                     self.loot_overshoot_f_tried = True
@@ -756,7 +1249,7 @@ class Controller:
             search_delay = float(self.c.get("loot_search_delay_seconds", 0.65))
             if self.loot_scan_counts == 0 and (now - self.loot_last_seen) < search_delay:
                 return Action("release")
-            full_circle = int(self.c.get("loot_scan_360_counts", 2520))
+            full_circle = int(self.c.get("loot_scan_360_counts", 2560))
             if self.loot_scan_counts >= full_circle:
                 return self.transition("SEARCH", now, 0.2)
             if self.scan_settle_remaining > 0:
@@ -766,7 +1259,7 @@ class Controller:
                 self.loot_last_scan = now
                 self.last_camera_turn_at = now
                 self.scan_settle_remaining = int(self.c.get("scan_settle_frames", 1))
-                step = int(self.c["scan_step"])
+                step = int(self.c.get("loot_scan_step", self.c["scan_step"]))
                 fixed_dir = int(self.c.get("scan_direction", 0))
                 direction = fixed_dir if fixed_dir in (-1, 1) else self.last_seen_side
                 self.loot_scan_counts += abs(step)
@@ -777,13 +1270,23 @@ class Controller:
 
     def menu_step(self, obs, now):
         if now - self.entered > 5:
+            if self.state == "KNIFE_OPEN" and obs.world_visible and not obs.missing_knife:
+                return self.fail_target(now, f"Equipment menu confirmation failed: {self.state}")
             return self.stop(f"Equipment menu confirmation failed: {self.state}")
         if self.state == "KNIFE_OPEN":
             # I was already sent when MISSING was confirmed. Wait for the equipment
             # window, then click the knife slot (the knife list opens after the click).
+            if obs.knife_list:
+                return self.transition("KNIFE_SLOT", now, .6)
             if obs.equipment:
                 self.transition("KNIFE_SLOT", now, .6)
                 return Action("click", self.c["knife_slot"])
+            # Retry pressing I if the game missed the first tap (e.g. ping/animation/lag).
+            if (self.knife_open_retries < 2
+                    and now - self.entered >= 1.6 * (self.knife_open_retries + 1)):
+                self.knife_open_retries += 1
+                self.next_at = now + 0.8
+                return Action("tap", self.c["equipment_key"], 0.12)
         elif self.state == "KNIFE_SLOT":
             # The knife menu is open. If no spare knife is available, stop safely.
             if obs.knife_list:

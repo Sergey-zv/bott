@@ -1,0 +1,171 @@
+{
+  "class_names": [
+    "exit_camp",
+    "exit_log"
+  ],
+  "box_format": "normalized_xyxy",
+  "images": [
+    {
+      "file": "exit_data/images/train/exit-01.jpg",
+      "split": "train",
+      "boxes": [
+        {"class": "exit_camp", "box": [0.000, 0.000, 0.245, 0.175]},
+        {"class": "exit_log", "box": [0.220, 0.090, 0.890, 0.455]}
+      ]
+    },
+    {
+      "file": "exit_data/images/train/exit-02.jpg",
+      "split": "train",
+      "boxes": [
+        {"class": "exit_camp", "box": [0.175, 0.000, 0.515, 0.155]},
+        {"class": "exit_log", "box": [0.245, 0.130, 0.820, 0.415]}
+      ]
+    },
+    {
+      "file": "exit_data/images/val/exit-03.jpg",
+      "split": "val",
+      "boxes": [
+        {"class": "exit_camp", "box": [0.165, 0.040, 0.425, 0.215]},
+        {"class": "exit_log", "box": [0.150, 0.165, 0.435, 0.385]}
+      ]
+    },
+    {
+      "file": "exit_data/images/train/exit-04.jpg",
+      "split": "train",
+      "boxes": [
+        {"class": "exit_camp", "box": [0.515, 0.335, 0.785, 0.460]},
+        {"class": "exit_log", "box": [0.665, 0.380, 1.000, 0.675]}
+      ]
+    },
+    {
+      "file": "exit_data/images/train/exit-05.jpg",
+      "split": "train",
+      "boxes": [
+        {"class": "exit_camp", "box": [0.565, 0.155, 0.875, 0.300]},
+        {"class": "exit_log", "box": [0.700, 0.220, 1.000, 0.500]}
+      ]
+    },
+    {
+      "file": "exit_data/images/train/exit-06.jpg",
+      "split": "train",
+      "boxes": [
+        {"class": "exit_camp", "box": [0.245, 0.025, 0.575, 0.230]},
+        {"class": "exit_log", "box": [0.530, 0.210, 1.000, 0.595]}
+      ]
+    },
+    {
+      "file": "exit_data/images/train/exit-07.jpg",
+      "split": "train",
+      "boxes": [
+        {"class": "exit_camp", "box": [0.265, 0.025, 0.495, 0.155]},
+        {"class": "exit_log", "box": [0.570, 0.145, 1.000, 0.415]}
+      ]
+    },
+    {
+      "file": "exit_data/images/train/exit-08.jpg",
+      "split": "train",
+      "boxes": [
+        {"class": "exit_camp", "box": [0.435, 0.395, 0.655, 0.510]},
+        {"class": "exit_log", "box": [0.580, 0.425, 0.855, 0.575]}
+      ]
+    },
+    {
+      "file": "exit_data/images/train/exit-09.jpg",
+      "split": "train",
+      "boxes": [
+        {"class": "exit_camp", "box": [0.065, 0.000, 0.375, 0.115]},
+        {"class": "exit_log", "box": [0.580, 0.070, 1.000, 0.415]}
+      ]
+    },
+    {
+      "file": "exit_data/images/val/exit-10.jpg",
+      "split": "val",
+      "boxes": [
+        {"class": "exit_camp", "box": [0.545, 0.135, 0.865, 0.290]},
+        {"class": "exit_log", "box": [0.650, 0.210, 1.000, 0.640]}
+      ]
+    },
+    {
+      "file": "exit_data/images/train/exit-11.jpg",
+      "split": "train",
+      "boxes": [
+        {"class": "exit_camp", "box": [0.165, 0.000, 0.505, 0.145]},
+        {"class": "exit_log", "box": [0.540, 0.085, 1.000, 0.430]}
+      ]
+    },
+    {"file": "dataset/images/train/2026-11-15_14-08-39.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/2026-11-15_14-08-46.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/2026-11-15_14-08-51.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/2026-11-15_14-09-01.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/2026-11-15_14-09-08.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/2026-11-15_14-09-13.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/2026-11-15_14-09-24.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/2026-11-15_14-09-31.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/2026-11-15_14-10-48.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/2026-11-15_14-10-52.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/2026-11-15_14-12-12.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/2026-11-15_14-12-18.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/beach-01.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/beach-02.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/beach-04.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/beach-05.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/beach-07.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/beach-08.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/dusk-01.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/dusk-02.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/dusk-03.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/dusk-04.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/dusk-05.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/sample-noon-000016.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/sample-noon-000041.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/sample-noon-000061.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/sample-noon-000071.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/sample-noon-000076.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/sample-noon-000086.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/sample-noon-000096.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/sample-noon-000106.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/sample-noon-000116.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/sample-noon-000136.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/sample-noon-000181.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/sample-noon-000201.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/sample-noon-000246.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/sample-noon-000296.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/sample-noon-000301.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/snow-01.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/snow-02.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/snow-04.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/snow-05.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/snow-07.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/sunny-01.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/sunny-04.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/sunny-09.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/sunny-10.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/sunny-11.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/harvest-01.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/harvest-02.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/harvest-03.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/harvest-04.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/harvest-05.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/harvest-06.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/harvest-07.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/harvest-08.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/harvest-09.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/harvest-10.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/harvest-11.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/harvest-12.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/sunlit-01.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/sunlit-02.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/sunlit-03.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/train/sunlit-04.jpg", "split": "train", "boxes": []},
+    {"file": "dataset/images/val/2026-11-15_14-11-24.jpg", "split": "val", "boxes": []},
+    {"file": "dataset/images/val/2026-11-15_14-12-07.jpg", "split": "val", "boxes": []},
+    {"file": "dataset/images/val/2026-11-15_14-12-14.jpg", "split": "val", "boxes": []},
+    {"file": "dataset/images/val/2026-11-15_14-12-22.jpg", "split": "val", "boxes": []},
+    {"file": "dataset/images/val/beach-03.jpg", "split": "val", "boxes": []},
+    {"file": "dataset/images/val/beach-06.jpg", "split": "val", "boxes": []},
+    {"file": "dataset/images/val/dusk-08.jpg", "split": "val", "boxes": []},
+    {"file": "dataset/images/val/dusk-09.jpg", "split": "val", "boxes": []},
+    {"file": "dataset/images/val/snow-03.jpg", "split": "val", "boxes": []},
+    {"file": "dataset/images/val/snow-06.jpg", "split": "val", "boxes": []}
+  ]
+}

@@ -10,13 +10,14 @@ class TrialBudget:
     MAX_ACTIONS = 120
     MAX_FORWARD_SECONDS = 10.0
     MAX_ATTACK_SECONDS = 12.0
-    MAX_CAMERA_COUNTS = 6000
+    MAX_CAMERA_COUNTS = 12000
     MAX_HARVEST_TAPS = 3
     MAX_HARVESTS = 1
 
-    def __init__(self, now, max_harvests=1, active_seconds=None):
+    def __init__(self, now, max_harvests=1, active_seconds=None, stop_on_low_health=False):
         self.created = now
         self.started = None
+        self.stop_on_low_health = bool(stop_on_low_health)
         self.max_harvests = max(1, min(5, int(max_harvests)))
         extra = self.max_harvests - 1
         default_active = self.ACTIVE_SECONDS + 15 * extra
@@ -24,13 +25,15 @@ class TrialBudget:
         self.max_actions = min(400, self.MAX_ACTIONS + 80 * extra)
         self.max_forward_seconds = self.MAX_FORWARD_SECONDS + 4.5 * extra
         self.max_attack_seconds = self.MAX_ATTACK_SECONDS + 6.0 * extra
-        self.max_camera_counts = self.MAX_CAMERA_COUNTS + 2500 * extra
+        self.max_camera_counts = self.MAX_CAMERA_COUNTS + 4000 * extra
         self.max_harvest_taps = self.MAX_HARVEST_TAPS * self.max_harvests
+        self.max_lock_taps = 20 * self.max_harvests
         self.actions = 0
         self.forward_seconds = 0.0
         self.attack_seconds = 0.0
         self.camera_counts = 0
         self.harvest_taps = 0
+        self.lock_taps = 0
         self.last_attack_evidence = None
         self._prev_health = None
         self.last_combat_damage_at = None
@@ -82,30 +85,41 @@ class TrialBudget:
             return self.stop("Trial is not armed")
         if self.actions >= self.max_actions:
             return self.stop("Trial action budget exhausted")
-        if (not observation.world_visible or observation.health_state not in ("healthy", "hidden")
+        valid_hp = ("healthy", "hidden") if self.stop_on_low_health else ("healthy", "low", "hidden")
+        if (not observation.world_visible or observation.health_state not in valid_hp
                 or observation.equipment or observation.knife_list):
             return self.stop("Trial requires a positively recognized world screen")
         has_carcass_glow = bool(observation.green and observation.green_center is not None)
         has_carcass_at_feet = bool(has_carcass_glow and observation.green_center[1] >= 720 * 0.68)
         has_live_enemy = bool(getattr(observation, "enemy_hp", False))
+        has_camera_lock = bool(
+            getattr(observation, "camera_locked", False)
+            or getattr(observation, "locked_marker", None) is not None
+        )
+        has_soft_reticle = bool(getattr(observation, "soft_marker", None) is not None)
+        is_attack_action = (
+            (action.kind == "hold" and action.value == "R")
+            or (action.kind == "mouse_tap" and str(action.value or "left").strip().lower() in ("left", "lmb"))
+        )
         under_defensive_attack = (
-            action.kind == "hold" and action.value == "R"
+            is_attack_action
             and self.last_combat_damage_at is not None
             and (now - self.last_combat_damage_at) <= 3.5
         )
         attack_vfx_carry = (
-            action.kind == "hold" and action.value == "R"
+            is_attack_action
             and self.last_attack_evidence is not None
             and (now - self.last_attack_evidence) <= 1.8
         )
         pending_scan_ok = action.kind == "move" and getattr(observation, "target_missing_for", 0.0) >= 0.45
         overshoot_step_ok = action.kind == "hold" and action.value == "S"
+        pending_lock_ok = has_camera_lock or (action.kind == "mouse_tap" and has_soft_reticle)
         if (observation.target_pending and not has_carcass_glow and not has_live_enemy
                 and not attack_vfx_carry and not under_defensive_attack and not pending_scan_ok
-                and not overshoot_step_ok):
+                and not overshoot_step_ok and not pending_lock_ok):
             return Action("release")
         if action.kind == "move":
-            clamped, error = self._approve_camera_delta(action.value, 280, 60)
+            clamped, error = self._approve_camera_delta(action.value, 720, 60)
             if error:
                 return self.stop(error)
             result = Action("move", clamped)
@@ -114,13 +128,13 @@ class TrialBudget:
             if not math.isfinite(action.duration) or not 0 < action.duration <= max_pulse:
                 return self.stop(f"Trial key hold exceeds {int(max_pulse * 1000)} ms")
             if action.value in ("W", "S"):
-                if action.value == "W" and observation.turtle is None and not has_carcass_glow:
+                if action.value == "W" and observation.turtle is None and not has_carcass_glow and not has_camera_lock:
                     return self.stop("Trial requires a fresh target or carcass glow before movement")
                 if self.forward_seconds + action.duration > self.max_forward_seconds + 1e-9:
                     return self.stop("Trial movement budget exhausted")
                 self.forward_seconds += action.duration
             else:
-                if observation.turtle is not None or has_live_enemy or under_defensive_attack:
+                if observation.turtle is not None or has_live_enemy or has_camera_lock or under_defensive_attack:
                     self.last_attack_evidence = now
                 elif not attack_vfx_carry:
                     return self.stop("Trial requires a fresh target before movement or attack")
@@ -129,7 +143,7 @@ class TrialBudget:
                 self.attack_seconds += action.duration
             steer = getattr(action, "steer", None)
             if steer is not None:
-                steer, error = self._approve_camera_delta(steer, 90, 35)
+                steer, error = self._approve_camera_delta(steer, 160, 35)
                 if error:
                     return self.stop(error)
             result = Action(
@@ -139,6 +153,32 @@ class TrialBudget:
                 steer=steer,
                 keep_held=bool(getattr(action, "keep_held", False)),
             )
+        elif action.kind == "mouse_tap":
+            btn = str(action.value or "left").strip().lower()
+            dur = float(action.duration or 0.05)
+            if btn in ("middle", "mmb"):
+                if observation.turtle is None and not has_soft_reticle:
+                    return self.stop("Trial requires a fresh target before locking camera")
+                if self.lock_taps >= self.max_lock_taps:
+                    return self.stop("Trial lock tap budget exhausted")
+                if not math.isfinite(dur) or not 0 < dur <= 0.12:
+                    return self.stop("Trial lock tap exceeds 120 ms")
+                self.lock_taps += 1
+                result = action
+            elif btn in ("left", "lmb"):
+                if observation.turtle is not None or has_live_enemy or has_camera_lock or under_defensive_attack:
+                    self.last_attack_evidence = now
+                elif not attack_vfx_carry:
+                    return self.stop("Trial requires a fresh target before movement or attack")
+                if not math.isfinite(dur) or not 0 < dur <= 0.15:
+                    return self.stop("Trial LMB tap exceeds 150 ms")
+                charge = max(dur, 0.20)
+                if self.attack_seconds + charge > self.max_attack_seconds + 1e-9:
+                    return self.stop("Trial attack budget exhausted")
+                self.attack_seconds += charge
+                result = action
+            else:
+                return self.stop("Trial forbids inventory, clicks, and unrelated keys")
         elif action.kind == "tap" and action.value == "F":
             post_kill_at_feet = (
                 self.attack_seconds >= 1.2
@@ -165,6 +205,7 @@ class TrialBudget:
             "requested_forward_seconds": round(self.forward_seconds, 3),
             "requested_attack_seconds": round(self.attack_seconds, 3),
             "requested_camera_counts": self.camera_counts,
-            "harvest_taps": self.harvest_taps, "reason": self.reason,
+            "harvest_taps": self.harvest_taps, "lock_taps": self.lock_taps,
+            "reason": self.reason,
             "note": "Approved action durations are budgets, not measured in-game effects.",
         }

@@ -41,12 +41,12 @@ class TrialTests(unittest.TestCase):
         self.assertAlmostEqual(self.budget.forward_seconds, .16)
 
     def test_camera_step_is_clamped(self):
-        result = self.budget.approve(Action("move", (350, -100)), world(), 2)
-        self.assertEqual(result.value, (280, -60))
+        result = self.budget.approve(Action("move", (900, -100)), world(), 2)
+        self.assertEqual(result.value, (720, -60))
 
     def test_total_camera_movement_is_limited(self):
         for _ in range(20):
-            self.assertEqual(self.budget.approve(Action("move", (250, 50)), world(), 2).kind, "move")
+            self.assertEqual(self.budget.approve(Action("move", (550, 50)), world(), 2).kind, "move")
         self.assertEqual(self.budget.approve(Action("move", (1, 0)), world(), 2).kind, "stop")
 
     def test_forward_time_is_limited(self):
@@ -109,11 +109,11 @@ class TrialTests(unittest.TestCase):
 
     def test_loot_walk_allowed_on_confirmed_green_carcass(self):
         obs = world(turtle=None, green=True, green_center=(640, 420), target_pending=True)
-        result = self.budget.approve(Action("hold", "W", .22, steer=(120, -50), keep_held=True), obs, 2)
+        result = self.budget.approve(Action("hold", "W", .22, steer=(200, -50), keep_held=True), obs, 2)
         self.assertEqual((result.kind, result.value), ("hold", "W"))
-        self.assertEqual(result.steer, (90, -35))
+        self.assertEqual(result.steer, (160, -35))
         self.assertTrue(result.keep_held)
-        self.assertEqual(self.budget.camera_counts, 125)
+        self.assertEqual(self.budget.camera_counts, 195)
 
     def test_steer_on_hold_is_charged_against_camera_budget(self):
         self.budget.camera_counts = self.budget.MAX_CAMERA_COUNTS - 10
@@ -125,7 +125,9 @@ class TrialTests(unittest.TestCase):
         self.assertEqual(result.kind, "stop")
 
     def test_visible_low_health_not_allowed(self):
-        result = self.budget.approve(Action("move", (10, 0)), world(health_state="low"), 2)
+        self.assertEqual(self.budget.approve(Action("move", (10, 0)), world(health_state="low"), 2).kind, "move")
+        self.budget.stop_on_low_health = True
+        result = self.budget.approve(Action("move", (10, 0)), world(health_state="low"), 3)
         self.assertEqual(result.kind, "stop")
 
     def test_pending_target_releases_keys(self):
@@ -138,6 +140,22 @@ class TrialTests(unittest.TestCase):
             budget = TrialBudget(0)
             budget.arm(1)
             self.assertEqual(budget.approve(action, world(), 2).kind, "stop")
+
+    def test_mouse_tap_middle_and_left_approved_with_target_and_bounded(self):
+        from marker_model import Marker
+        # Middle mouse lock requires a target or soft_marker.
+        b_no = TrialBudget(0)
+        b_no.arm(1)
+        self.assertEqual(b_no.approve(Action("mouse_tap", "middle", 0.05), world(turtle=None), 2).kind, "stop")
+        obs_soft = world(turtle=None, soft_marker=Marker(640, 320, 8.5, 0.7, kind="soft"), target_pending=True)
+        self.assertEqual(self.budget.approve(Action("mouse_tap", "middle", 0.05), obs_soft, 2).kind, "mouse_tap")
+        # Left mouse melee attack allowed with locked camera or fresh turtle, and bounded by attack budget.
+        obs_locked = world(turtle=None, camera_locked=True, target_pending=True)
+        self.assertEqual(self.budget.approve(Action("mouse_tap", "left", 0.045), obs_locked, 2.2).kind, "mouse_tap")
+        for i in range(59):
+            res = self.budget.approve(Action("mouse_tap", "left", 0.045), obs_locked, 2.5 + i * 0.25)
+            self.assertEqual(res.kind, "mouse_tap")
+        self.assertEqual(self.budget.approve(Action("mouse_tap", "left", 0.045), obs_locked, 20.0).kind, "stop")
 
     def test_f_requires_butchering_prompt(self):
         self.assertEqual(self.budget.approve(Action("tap", "F"), world(), 2).kind, "stop")

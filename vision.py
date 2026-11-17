@@ -59,7 +59,7 @@ _DIAMOND_KERNEL /= float(np.linalg.norm(_DIAMOND_KERNEL))
 
 
 def detect_carcass_diamonds(image, turtles):
-    """Detect the crisp 7x7 white interact diamond (◆) on sunlit dead carcasses inside turtle boxes."""
+    """Detect the crisp 7x7 white interact diamond (◆) on dead carcasses inside/near turtle boxes."""
     if not turtles:
         return []
     h, w = image.shape[:2]
@@ -72,54 +72,73 @@ def detect_carcass_diamonds(image, turtles):
         bx, by, bw, bh = turtle.box
         if bw < 30 or bh < 25:
             continue
-        pad_x, pad_y = max(6, round(bw * 0.12)), max(6, round(bh * 0.12))
-        x1 = max(6, round(bx + pad_x))
-        y1 = max(6, round(by + pad_y))
-        x2 = min(w - 6, round(bx + bw - pad_x))
-        y2 = min(h - 6, round(by + bh - pad_y))
+        pad_x = max(6, round(bw * 0.08))
+        pad_top = max(2, round(bh * 0.04))
+        pad_bot = max(16, round(bh * 0.25))
+        x1 = max(6, round(bx - pad_x))
+        y1 = max(6, round(by - pad_top))
+        x2 = min(w - 6, round(bx + bw + pad_x))
+        y2 = min(h - 6, round(by + bh + pad_bot))
         if x2 - x1 < 12 or y2 - y1 < 12:
             continue
-        cand_mask = ((val[y1:y2, x1:x2] >= 218) & (sat[y1:y2, x1:x2] <= 34)).astype(np.uint8)
-        if np.count_nonzero(cand_mask) < 10:
-            continue
-        nl, _, stats, cents = cv2.connectedComponentsWithStats(cand_mask)
+        v_roi = val[y1:y2, x1:x2]
+        s_roi = sat[y1:y2, x1:x2]
+        # Pass 1 catches dark/wet shells (val ~202..225); pass 2 isolates crisp white
+        # diamonds sitting on bright sunlit water (even after 4:2:0 JPEG chroma bleed).
+        m1 = ((v_roi >= 198) & (s_roi <= 44)).astype(np.uint8)
+        m2 = (((v_roi - s_roi) >= 205) & (v_roi >= 230) & (s_roi <= 44)).astype(np.uint8)
         best_in_box = None
-        for idx in range(1, nl):
-            cw, ch, area = int(stats[idx, 2]), int(stats[idx, 3]), int(stats[idx, 4])
-            if not (5 <= cw <= 11 and 5 <= ch <= 11 and 14 <= area <= 52):
+        for cand_mask in (m1, m2):
+            if np.count_nonzero(cand_mask) < 10:
                 continue
-            fill = area / float(cw * ch)
-            if not (0.42 <= fill <= 0.72):
-                continue
-            cx0 = round(x1 + cents[idx][0])
-            cy0 = round(y1 + cents[idx][1])
-            for dy in (-1, 0, 1):
-                for dx in (-1, 0, 1):
-                    cx, cy = cx0 + dx, cy0 + dy
-                    if not (6 <= cx < w - 6 and 6 <= cy < h - 6):
-                        continue
-                    pv = val[cy - 5:cy + 6, cx - 5:cx + 6]
-                    ps = sat[cy - 5:cy + 6, cx - 5:cx + 6]
-                    pg = gray[cy - 5:cy + 6, cx - 5:cx + 6]
-                    inner_v = float(pv[_DIAMOND_INNER].mean())
-                    inner_s = float(ps[_DIAMOND_INNER].mean())
-                    inner_std = float(pg[_DIAMOND_INNER].std())
-                    ring_v = float(pv[_DIAMOND_RING].mean())
-                    ring_s = float(ps[_DIAMOND_RING].mean())
-                    corner_v = float(pv[_DIAMOND_CORNER].mean())
-                    corner_s = float(ps[_DIAMOND_CORNER].mean())
-                    dv = inner_v - ring_v
-                    ds = ring_s - inner_s
-                    if not (inner_v >= 225 and inner_s <= 26 and inner_std <= 11.0
-                            and dv >= 18.0 and (inner_v - corner_v) >= 18.0
-                            and (ds >= 20.0 or dv >= 35.0) and (corner_s - inner_s) >= 18.0):
-                        continue
-                    sig = pv - ps
-                    p_norm = sig - sig.mean()
-                    nrm = float(np.linalg.norm(p_norm))
-                    corr = float((p_norm * _DIAMOND_KERNEL).sum() / nrm) if nrm > 1e-3 else 0.0
-                    if corr >= 0.45 and (best_in_box is None or corr > best_in_box[0]):
-                        best_in_box = (corr, cx, cy)
+            nl, _, stats, cents = cv2.connectedComponentsWithStats(cand_mask)
+            for idx in range(1, nl):
+                cw, ch, area = int(stats[idx, 2]), int(stats[idx, 3]), int(stats[idx, 4])
+                if not (5 <= cw <= 11 and 5 <= ch <= 11 and 14 <= area <= 52):
+                    continue
+                fill = area / float(cw * ch)
+                if not (0.40 <= fill <= 0.74):
+                    continue
+                cx0 = round(x1 + cents[idx][0])
+                cy0 = round(y1 + cents[idx][1])
+                if cx0 < round(0.06 * w) or cy0 < round(0.14 * h):
+                    continue
+                for dy in (-1, 0, 1):
+                    for dx in (-1, 0, 1):
+                        cx, cy = cx0 + dx, cy0 + dy
+                        if not (6 <= cx < w - 6 and 6 <= cy < h - 6):
+                            continue
+                        pv = val[cy - 5:cy + 6, cx - 5:cx + 6]
+                        ps = sat[cy - 5:cy + 6, cx - 5:cx + 6]
+                        pg = gray[cy - 5:cy + 6, cx - 5:cx + 6]
+                        inner_v = float(pv[_DIAMOND_INNER].mean())
+                        inner_s = float(ps[_DIAMOND_INNER].mean())
+                        inner_std = float(pg[_DIAMOND_INNER].std())
+                        ring_v = float(pv[_DIAMOND_RING].mean())
+                        ring_s = float(ps[_DIAMOND_RING].mean())
+                        corner_v = float(pv[_DIAMOND_CORNER].mean())
+                        corner_s = float(ps[_DIAMOND_CORNER].mean())
+                        dv = inner_v - ring_v
+                        ds = ring_s - inner_s
+                        dcv = inner_v - corner_v
+                        dcs = corner_s - inner_s
+                        high_contrast_bright = (
+                            inner_v >= 240 and inner_s <= 38 and inner_std <= 6.0
+                            and ds >= 18.0 and dcs >= 22.0
+                            and (dv + ds) >= 42.0 and (dcv + dcs) >= 48.0
+                        )
+                        if not (inner_v >= 202 and inner_std <= 7.8 and dv >= 14.0 and dcv >= 14.0
+                                and ds >= 4.0 and dcs >= 5.0
+                                and (dv + ds) >= 28.0 and (dcv + dcs) >= 28.0
+                                and (inner_s <= 28 or high_contrast_bright)):
+                            continue
+                        sig = pv - ps
+                        p_norm = sig - sig.mean()
+                        nrm = float(np.linalg.norm(p_norm))
+                        corr = float((p_norm * _DIAMOND_KERNEL).sum() / nrm) if nrm > 1e-3 else 0.0
+                        min_corr = 0.35 if high_contrast_bright else 0.43
+                        if corr >= min_corr and (best_in_box is None or corr > best_in_box[0]):
+                            best_in_box = (corr, cx, cy)
         if best_in_box is not None:
             hits.append((best_in_box[1], best_in_box[2]))
     return hits
@@ -149,6 +168,7 @@ class Detection:
     score: float
     name: str
     looted: bool = False
+    out_of_bounds: bool = False
 
     @property
     def center(self):
@@ -213,9 +233,13 @@ class Observation:
     alive: bool = False
     green: bool = False
     green_center: tuple | None = None
+    carcass_diamond: bool = False
     enemy_hp: bool = False
     enemy_hp_center: tuple | None = None
     target_lock: bool = False
+    soft_marker: object | None = None
+    locked_marker: object | None = None
+    camera_locked: bool = False
     world_visible: bool = False
     compass_visible: bool = False
     health_state: str = "unknown"
@@ -228,11 +252,14 @@ class Observation:
     marker_streak: int = 0
     marker_confirmed: bool = False
     marker_roi_attempted: bool = False
+    exit_close: bool = False
+    exit_boxes: list[Detection] = field(default_factory=list)
     scores: dict = field(default_factory=dict)
 
 
 class Vision:
-    def __init__(self, config, assets=None, detector=None):
+    def __init__(self, config, assets=None, detector=None, exit_guard=None):
+        from exit_guard import ExitGuardDetector
         from marker_association import LockConfirmation
         from marker_detector import MarkerTracker
         from marker_model import MarkerDetector
@@ -245,6 +272,10 @@ class Vision:
         self.assets = Path(assets or ROOT / "assets")
         self.templates = []
         self.detector = detector if detector is not None else YoloDetector(config)
+        self.exit_guard = (
+            exit_guard if exit_guard is not None
+            else (ExitGuardDetector(config) if (config.get("exit_guard") or {}).get("enabled", False) else None)
+        )
         self.selector = TargetSelector(self.width, self.height, config.get("targeting"))
         marker_cfg = config.get("marker") or {}
         self.marker_enabled = bool(marker_cfg.get("enabled", True))
@@ -269,6 +300,9 @@ class Vision:
                 0.0, 255.0,
             )
         manifest = json.loads((self.assets / "manifest.json").read_text("utf-8"))
+        # Evaluate primary screen/menu headers before sub-items that depend on them.
+        priority_order = {"equipment": 0, "knife_list": 1, "harvest": 2, "busy": 3, "missing_knife": 4}
+        manifest.sort(key=lambda item: priority_order.get(item["kind"], 5))
         for item in manifest:
             if item["kind"] in ("turtle", "target_lock"):
                 continue
@@ -290,7 +324,10 @@ class Vision:
 
     def warmup(self):
         """Initialize model kernels without capturing the desktop or sending input."""
-        self.detector.detect(np.zeros((self.height, self.width, 3), dtype=np.uint8))
+        blank = np.zeros((self.height, self.width, 3), dtype=np.uint8)
+        self.detector.detect(blank)
+        if self.exit_guard is not None and getattr(self.exit_guard, "available", False):
+            self.exit_guard.detect(blank)
         self.reset_tracking()
 
     def observe(self, raw, now=None):
@@ -364,21 +401,57 @@ class Vision:
         obs.marker_streak = tracked.streak
         obs.marker_confirmed = tracked.confirmed
         obs.scores["target_lock"] = max((marker.score for marker in obs.markers), default=0)
-        marker = tracked.marker
-        if (tracked.confirmed and marker is not None
+        locked_hits = [m for m in obs.markers if getattr(m, "kind", "soft") == "locked"]
+        obs.locked_marker = max(locked_hits, key=lambda m: m.score, default=None)
+        obs.camera_locked = obs.locked_marker is not None
+        marker = obs.locked_marker if obs.locked_marker is not None else tracked.marker
+        if (marker is not None and (tracked.confirmed or obs.camera_locked)
                 and self.config.get("marker", {}).get("roi_recovery", True)
                 and not any(marker_inside(marker, target) for target in obs.turtles)):
             obs.marker_roi_attempted = True
             recovered = recover_turtle(image, marker, self.detector)
             obs.turtles = merge_recovered(obs.turtles, recovered)
-        lock_locations = [marker.center] if tracked.confirmed and marker is not None else []
-        selection = self.selector.update(obs.turtles if obs.world_visible else [], now, lock_locations)
+        if obs.world_visible and self.exit_guard is not None and getattr(self.exit_guard, "available", False):
+            from exit_guard import evaluate_exit_guard
+            obs.exit_boxes = self.exit_guard.detect(image)
+            obs.scores["exit_guard"] = max((box.score for box in obs.exit_boxes), default=0.0)
+            obs.exit_close, oob_indices = evaluate_exit_guard(obs.exit_boxes, obs.turtles, self.width, self.height)
+            for idx in oob_indices:
+                obs.turtles[idx].out_of_bounds = True
+        active_turtles = [t for t in obs.turtles if not getattr(t, "out_of_bounds", False)]
+        lock_locations = ([obs.locked_marker.center] if obs.locked_marker is not None
+                          else ([marker.center] if tracked.confirmed and marker is not None else []))
+        selection = self.selector.update(active_turtles if obs.world_visible else [], now, lock_locations)
         obs.turtle = selection.target
         obs.target_id = selection.target_id
         obs.target_pending = selection.pending
         obs.target_missing_for = selection.missing_for
         obs.target_lock = self.lock_confirmation.update(
-            marker, tracked.confirmed, obs.turtle, obs.target_id, obs.target_pending, now)
+            marker, tracked.confirmed or obs.camera_locked, obs.turtle, obs.target_id, obs.target_pending, now)
+        if obs.world_visible and not obs.camera_locked:
+            soft_hits = [m for m in obs.markers if getattr(m, "kind", "soft") == "soft"]
+            if soft_hits:
+                live_active = [t for t in active_turtles if not getattr(t, "looted", False)]
+                def _near_t(m, t, pad=32.0):
+                    tx, ty, tw, th = t.box
+                    return tx - pad <= m.x <= tx + tw + pad and ty - pad <= m.y <= ty + th + pad
+                if obs.turtle is not None and not getattr(obs.turtle, "looted", False):
+                    on_sel = [m for m in soft_hits if _near_t(m, obs.turtle)]
+                    if on_sel:
+                        obs.soft_marker = max(on_sel, key=lambda m: m.score)
+                if obs.soft_marker is None and live_active:
+                    on_any = [m for m in soft_hits if any(_near_t(m, t) for t in live_active)]
+                    if on_any:
+                        obs.soft_marker = max(on_any, key=lambda m: m.score)
+                if obs.soft_marker is None:
+                    centered = [
+                        m for m in soft_hits
+                        if m.score >= 0.52
+                        and abs(m.x - self.width * 0.5) <= self.width * 0.16
+                        and abs(m.y - self.height * 0.42) <= self.height * 0.18
+                    ]
+                    if centered:
+                        obs.soft_marker = max(centered, key=lambda m: m.score)
         if tracked.confirmed and obs.turtle is None:
             obs.marker_reason = "marker_without_fresh_turtle"
         if obs.world_visible:
@@ -414,31 +487,41 @@ class Vision:
                     if ic_score >= 0.72 and red_cols >= 60:
                         obs.missing_knife = True
                         obs.scores["missing_knife"] = max(obs.scores.get("missing_knife", 0.0), float(ic_score))
-            x1, y1 = round(0.06 * self.width), round(0.25 * self.height)
+            x1, y1 = round(0.06 * self.width), round(0.18 * self.height)
             x2, y2 = round(0.94 * self.width), round(0.86 * self.height)
-            hsv = cv2.cvtColor(image[y1:y2, x1:x2], cv2.COLOR_BGR2HSV)
-            green_mask = cv2.inRange(hsv, (35, 95, 150), (90, 255, 255))
+            roi = image[y1:y2, x1:x2]
+            hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+            # Two-tier carcass glow detection: bright saturated sparkle core + softer green halo
+            # catches sunlit/distant/dusk carcasses (e.g. beach-02, 14-11-24, harvest-10/12) without catching grass.
+            core_mask = cv2.inRange(hsv, (35, 90, 150), (90, 255, 255))
+            halo_mask = cv2.inRange(hsv, (34, 75, 120), (90, 255, 255))
             # Exclude the left [Мир] chat / potions / HP-bar area (y >= 0.60 always masked;
             # 0.54..0.60 masked outside YOLO turtle boxes so real dead turtles just above
-            # the chat box like image-24 are still caught while 4-line chat text never matches!)
+            # the chat box are still caught while 4-line chat text never matches!)
             # and exclude the bottom-right hotbar.
             chat_top_y = max(0, round(0.54 * self.height) - y1)
             chat_strict_y = max(0, round(0.60 * self.height) - y1)
             chat_right_x = max(0, round(0.37 * self.width) - x1)
-            chat_band = green_mask[chat_top_y:chat_strict_y, :chat_right_x].copy()
-            green_mask[chat_top_y:, :chat_right_x] = 0
+            chat_band_core = core_mask[chat_top_y:chat_strict_y, :chat_right_x].copy()
+            chat_band_halo = halo_mask[chat_top_y:chat_strict_y, :chat_right_x].copy()
+            core_mask[chat_top_y:, :chat_right_x] = 0
+            halo_mask[chat_top_y:, :chat_right_x] = 0
             for t in obs.turtles:
                 tx, ty, tw, th = t.box
-                rx1 = max(0, round(tx - 15) - x1)
-                rx2 = min(chat_right_x, round(tx + tw + 15) - x1)
-                ry1 = max(chat_top_y, round(ty - 15) - y1)
-                ry2 = min(chat_strict_y, round(ty + th + 15) - y1)
+                rx1 = max(0, round(tx - 12) - x1)
+                rx2 = min(chat_right_x, round(tx + tw + 12) - x1)
+                ry1 = max(chat_top_y, round(ty - 12) - y1)
+                ry2 = min(chat_strict_y, round(ty + th + 12) - y1)
                 if rx2 > rx1 and ry2 > ry1:
-                    green_mask[ry1:ry2, rx1:rx2] = chat_band[ry1 - chat_top_y:ry2 - chat_top_y, rx1:rx2]
-            green_mask[max(0, round(0.74 * self.height) - y1):, max(0, round(0.82 * self.width) - x1):] = 0
-            grouped = cv2.dilate(green_mask, np.ones((5, 5), np.uint8))
-            num_labels, labels, _, centroids = cv2.connectedComponentsWithStats(grouped)
-            fg_x1, fg_y1 = round(0.10 * self.width), round(0.42 * self.height)
+                    core_mask[ry1:ry2, rx1:rx2] = chat_band_core[ry1 - chat_top_y:ry2 - chat_top_y, rx1:rx2]
+                    halo_mask[ry1:ry2, rx1:rx2] = chat_band_halo[ry1 - chat_top_y:ry2 - chat_top_y, rx1:rx2]
+            hotbar_y = max(0, round(0.74 * self.height) - y1)
+            hotbar_x = max(0, round(0.82 * self.width) - x1)
+            core_mask[hotbar_y:, hotbar_x:] = 0
+            halo_mask[hotbar_y:, hotbar_x:] = 0
+            grouped = cv2.dilate(halo_mask, np.ones((5, 5), np.uint8))
+            num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(grouped)
+            fg_x1, fg_y1 = round(0.125 * self.width), round(0.36 * self.height)
             fg_x2, fg_y2 = round(0.90 * self.width), round(0.86 * self.height)
             recent_green = (self._last_green_center is not None and (now - self._last_green_at) <= 2.0)
 
@@ -457,27 +540,46 @@ class Vision:
 
             chosen, best_priority = None, -1e9
             for label in range(1, num_labels):
-                raw_pixels = int(np.count_nonzero(green_mask[labels == label]))
-                if raw_pixels < 12:
+                blob_halo = (labels == label) & (halo_mask > 0)
+                halo_pixels = int(np.count_nonzero(blob_halo))
+                core_pixels = int(np.count_nonzero((labels == label) & (core_mask > 0)))
+                if core_pixels < 5 or halo_pixels < 10:
+                    continue
+                vals_hsv = hsv[blob_halo]
+                vals_bgr = roi[blob_halo].astype(np.float32)
+                green_excess = float((vals_bgr[:, 1] - 0.5 * (vals_bgr[:, 0] + vals_bgr[:, 2])).mean())
+                max_sat = int(vals_hsv[:, 1].max())
+                max_val = int(vals_hsv[:, 2].max())
+                sunlit_orb = (max_sat >= 92 and max_val >= 224 and green_excess >= 35.0)
+                if not sunlit_orb and (max_sat < 125 or max_val < 175 or green_excess < 32.0):
+                    continue
+                bw = int(stats[label, cv2.CC_STAT_WIDTH])
+                bh = int(stats[label, cv2.CC_STAT_HEIGHT])
+                fill = halo_pixels / max(1, bw * bh)
+                # Reject tall/sprawling sunlit beach grass tufts (fill <= 7%, bh >= 70 px);
+                # real glowing carcass orbs are compact blobs (fill >= 11%, bh <= 55 px).
+                if bh > 62 or bw > 80 or fill < 0.10:
                     continue
                 gx = round(x1 + centroids[label][0])
                 gy = round(y1 + centroids[label][1])
-                on_turtle = any(
-                    tx - 35 <= gx <= tx + tw + 35 and ty - 35 <= gy <= ty + th + 35
-                    for t in obs.turtles for tx, ty, tw, th in (t.box,)
-                )
+                matching_turtles = [
+                    t for t in obs.turtles
+                    if t.box[0] - 12 <= gx <= t.box[0] + t.box[2] + 12
+                    and t.box[1] - 24 <= gy <= t.box[1] + t.box[3] + 12
+                ]
+                on_turtle = bool(matching_turtles)
                 # A green blob sitting on an already-butchered grey husk must never be
                 # chased (it is chat foliage behind the shell, not an unbutchered carcass).
-                if on_turtle and all(
-                    t.looted for t in obs.turtles
-                    if t.box[0] - 35 <= gx <= t.box[0] + t.box[2] + 35
-                    and t.box[1] - 35 <= gy <= t.box[1] + t.box[3] + 35
-                ):
+                if on_turtle and all(t.looted for t in matching_turtles):
                     continue
-                in_fg = (raw_pixels >= 18 and fg_x1 <= gx <= fg_x2 and fg_y1 <= gy <= fg_y2)
+                big_fg = (core_pixels >= 12 and halo_pixels >= 22
+                          and (max_sat >= 130 or sunlit_orb) and max_val >= 205)
+                small_fg = (core_pixels >= 6 and halo_pixels >= 10 and max_sat >= 155 and max_val >= 180
+                            and green_excess >= 42.0)
+                in_fg = (big_fg or small_fg) and (fg_x1 <= gx <= fg_x2 and fg_y1 <= gy <= fg_y2)
                 if not (on_turtle or in_fg):
                     continue
-                priority = _carcass_priority(gx, gy, raw_pixels, on_turtle)
+                priority = _carcass_priority(gx, gy, halo_pixels, on_turtle)
                 if priority > best_priority:
                     best_priority = priority
                     chosen = (gx, gy)
@@ -491,6 +593,7 @@ class Vision:
                     if priority > best_priority:
                         best_priority = priority
                         chosen = (dx_c, dy_c)
+                        obs.carcass_diamond = True
             if chosen is not None:
                 obs.green = True
                 obs.green_center = chosen
@@ -576,22 +679,43 @@ class Vision:
 
 def annotate(image, observation):
     image = image.copy()
+    for exit_box in observation.exit_boxes:
+        x, y, w, h = exit_box.box
+        color = (0, 0, 220) if exit_box.name == "exit_camp" else (255, 180, 0)
+        cv2.rectangle(image, (x, y), (x + w, y + h), color, 1)
+        cv2.putText(image, f"{exit_box.name} {exit_box.score:.2f}", (x, max(y + 14, 14)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1)
     for marker in observation.markers:
-        color = (0, 255, 0) if observation.target_lock else (255, 0, 255)
-        cv2.circle(image, tuple(round(value) for value in marker.center), round(marker.radius)+3, color, 1)
+        is_locked = getattr(marker, "kind", "soft") == "locked"
+        color = (0, 255, 0) if is_locked else (255, 0, 255)
+        center = tuple(round(value) for value in marker.center)
+        cv2.circle(image, center, round(marker.radius) + 3, color, 2 if is_locked else 1)
+        tag = "LOCK" if is_locked else "SOFT"
+        cv2.putText(image, f"{tag} {marker.score:.2f}", (center[0] + 14, max(center[1] - 6, 16)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.42, color, 1)
     for target in observation.turtles:
         x, y, w, h = target.box
-        color = (0, 255, 255) if target is observation.turtle else (255, 160, 0)
+        if getattr(target, "out_of_bounds", False):
+            color = (128, 128, 128)
+            label = f"OOB {target.score:.3f}"
+        else:
+            color = (0, 255, 255) if target is observation.turtle else (255, 160, 0)
+            label = f"turtle {target.score:.3f}"
         cv2.rectangle(image, (x, y), (x + w, y + h), color, 2)
-        cv2.putText(image, f"turtle {target.score:.3f}", (x, max(y - 8, 20)),
+        cv2.putText(image, label, (x, max(y - 8, 20)),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1)
     if observation.green_center is not None:
-        cv2.circle(image, tuple(round(v) for v in observation.green_center), 6, (0, 170, 0), -1)
+        center = tuple(round(v) for v in observation.green_center)
+        cv2.circle(image, center, 6, (0, 170, 0), -1)
+        if observation.carcass_diamond:
+            cv2.circle(image, center, 9, (255, 255, 255), 2)
     if observation.enemy_hp_center is not None:
         cv2.circle(image, tuple(round(v) for v in observation.enemy_hp_center), 6, (0, 0, 255), 2)
     flags = [name for name in ("harvest", "busy", "missing_knife", "equipment",
                               "knife_list", "knife_available", "knife_equipped",
-                              "hud", "alive", "green", "enemy_hp", "target_lock") if getattr(observation, name)]
+                              "hud", "alive", "green", "carcass_diamond", "enemy_hp",
+                              "camera_locked", "target_lock", "exit_close")
+             if getattr(observation, name)]
     cv2.putText(image, " | ".join(flags), (15, 25),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.52, (0, 255, 0), 1)
     status = (f"world={observation.world_visible} HP={observation.health_state} "
@@ -599,6 +723,7 @@ def annotate(image, observation):
               f"missing={observation.target_missing_for:.2f}s")
     cv2.putText(image, status, (15, 48), cv2.FONT_HERSHEY_SIMPLEX, .52, (0, 255, 255), 1)
     marker_status = (f"marker={observation.marker_reason} streak={observation.marker_streak} "
-                     f"ROI={observation.marker_roi_attempted} lock={observation.target_lock}")
+                     f"ROI={observation.marker_roi_attempted} cam_lock={observation.camera_locked} "
+                     f"soft={observation.soft_marker is not None}")
     cv2.putText(image, marker_status, (15, 70), cv2.FONT_HERSHEY_SIMPLEX, .5, (255, 0, 255), 1)
     return image

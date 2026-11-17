@@ -1,5 +1,5 @@
 {
-  "trained_at": "2026-11-16T11:34:56.173769+00:00",
+  "trained_at": "2026-11-17T09:42:10.035094+00:00",
   "architecture": "YOLO11n",
   "pretrained_source": "Ultralytics official yolo11n.pt",
   "classes": [
@@ -14,10 +14,10 @@
   "learning_rate": 0.0008,
   "freeze": 0,
   "warmup_bias_lr": 0.0,
-  "checkpoint": "C:\\Users\\Andromeda\\Documents\\archeage-turtle-bot\\training\\turtles-full-aug-20261116-180643\\weights\\best.pt",
+  "checkpoint": "C:\\Users\\Andromeda\\Documents\\archeage-turtle-bot\\training\\turtles-full-aug-20261117-154525\\weights\\best.pt",
   "test_used_for_training": false,
-  "annotations_sha256": "43cca44f9bc5519b6b8760a1c6b2f4eef8b912b12ee4ca255ee94d3bcd811c1b",
-  "weights_sha256": "1b863e817daee03b7c290600f75d178e4233fd2a92e0d931b108fd6e76495659",
+  "annotations_sha256": "2f6b8c40006d388ffa3459660feae0372348aca1765e838551ad530af752620c",
+  "weights_sha256": "7322f5e13437e5deac4c37f6a9aefb19a4ddb0d13bce5ae66f7b8cd617756f72",
   "torch": "2.7.1+cu128",
   "limitations": "Small manually annotated bootstrap dataset; not validated for unattended play."
 }

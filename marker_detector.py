@@ -20,7 +20,7 @@ class MarkerTracker:
         self.required = int(settings.get("confirm_frames", 2))
         self.max_gap = float(settings.get("max_gap_seconds", .8))
         self.max_speed = float(settings.get("max_speed_pixels_per_second", 600))
-        if not 2 <= self.required <= 5 or not .1 <= self.max_gap <= 1.2 or not 20 <= self.max_speed <= 1000:
+        if not 1 <= self.required <= 5 or not .1 <= self.max_gap <= 1.2 or not 20 <= self.max_speed <= 1000:
             raise ValueError("Invalid marker tracking limits")
         self.reset()
 
@@ -40,7 +40,14 @@ class MarkerTracker:
             self.streak = 0
             self.first_seen = None
             return MarkerObservation()
-        ordered = sorted(candidates, key=lambda marker: marker.score, reverse=True)
+        ordered = sorted(
+            candidates,
+            key=lambda marker: (1 if getattr(marker, "kind", "soft") == "locked" else 0, marker.score),
+            reverse=True,
+        )
+        locked_only = [m for m in ordered if getattr(m, "kind", "soft") == "locked"]
+        if locked_only:
+            ordered = locked_only
         compatible = ordered
         if self.last is not None:
             dt = max(0, now-self.last_seen)
@@ -69,5 +76,5 @@ class MarkerTracker:
             self.first_seen = now
         self.streak += 1
         self.last, self.last_seen = chosen, now
-        confirmed = self.streak >= self.required and now-self.first_seen >= .05
+        confirmed = self.streak >= self.required and (self.required == 1 or now-self.first_seen >= .05)
         return MarkerObservation(chosen, confirmed, "confirmed" if confirmed else "confirming", self.streak)

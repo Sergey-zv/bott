@@ -37,11 +37,18 @@ def fingerprint():
         "detection_metrics.py", "annotations.json", "dataset.py",
         "controller.py", "windows_io.py", "bot.py", "train_yolo.py")]
     files += [ROOT / name for name in ("targeting.py", "screen_state.py", "replay_recording.py", "trial_mode.py")]
+    files += [ROOT / name for name in ("exit_guard.py", "exit_dataset.py", "train_exit_guard.py", "exit_annotations.json")]
     files += [ROOT / name for name in ("marker_model.py", "marker_detector.py", "marker_association.py",
                                       "train_marker.py", "evaluate_marker.py", "marker_annotations.json")]
+    exit_weights = Path((config.get("exit_guard") or {}).get("weights", "models/exit_guard.pt"))
+    exit_weights = exit_weights if exit_weights.is_absolute() else ROOT / exit_weights
+    files += [exit_weights]
     marker_path = Path(config.get("marker", {}).get("model", "models/marker_contrast.npz"))
     marker_path = marker_path if marker_path.is_absolute() else ROOT/marker_path
     files += [marker_path, marker_path.with_suffix(".json")]
+    reticle_path = Path(config.get("marker", {}).get("reticle_model", "models/reticle_templates.npz"))
+    reticle_path = reticle_path if reticle_path.is_absolute() else ROOT/reticle_path
+    files += [reticle_path, reticle_path.with_suffix(".json")]
     files += [weights, *sorted((ROOT / "assets").glob("*"))]
     source = (ROOT / config["source_dir"]).resolve()
     files += [resolve_source_image(row, source) for row in load_annotations()["images"]]

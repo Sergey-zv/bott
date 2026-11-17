@@ -1,0 +1,28 @@
+{
+  "trained_at": "2026-11-17T16:20:02.918880+00:00",
+  "architecture": "YOLO11n",
+  "pretrained_source": "Ultralytics official yolo11n.pt",
+  "classes": [
+    "exit_camp",
+    "exit_log"
+  ],
+  "epochs_requested": 80,
+  "imgsz": 640,
+  "batch": 2,
+  "device": "0",
+  "augmented_train": true,
+  "counts": {
+    "train": {
+      "images": 209,
+      "objects": 162
+    },
+    "val": {
+      "images": 12,
+      "objects": 4
+    }
+  },
+  "checkpoint": "C:\\Users\\Andromeda\\Documents\\archeage-turtle-bot\\training\\exit-guard-yolo11n\\weights\\best.pt",
+  "exit_annotations_sha256": "0abfa75e3b2c8049e5abf1c91493c91c76d32059ae6bfcff92c8ca335413f880",
+  "weights_sha256": "c5f19d6c7ed5654f9fa55ef2bc438eeb02ba4698afd77553d8b710ad3e1144c8",
+  "torch": "2.7.1+cu128"
+}
