@@ -1,7 +1,10 @@
 @echo off
 setlocal
-chcp 65001 >nul
 set PYTHONUTF8=1
 cd /d "%~dp0"
-".venv\Scripts\python.exe" record_frames.py %*
+set "PY=.venv\Scripts\python.exe"
+if exist "%PY%" goto run
+set "PY=python"
+:run
+%PY% record_frames.py %*
 pause

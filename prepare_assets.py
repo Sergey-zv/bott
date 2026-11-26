@@ -39,7 +39,13 @@ def prepare(source):
         if kind == "knife_equipped":
             item["region"] = [.202, .44, .245, .52]
         elif kind == "knife_available":
-            item["region"] = [.055, .145, .10, .23]
+            # Не только ПЕРВЫЙ слот: список ножей рисуется сеткой, и выбранный предмет
+            # подсвечивается рамкой (его иконка даёт более низкий балл). Раньше регион
+            # был узким [.055, .145, .10, .23] — при малейшем сдвиге/масштабе UI нож
+            # переставал находиться, и бот ошибочно писал «No spare hunting knives».
+            item["region"] = [.045, .12, .30, .62]
+            item["scales"] = [0.95, 1.0, 1.05]
+            item["threshold"] = 0.62
         elif kind in ("equipment", "knife_list"):
             item["region"] = [0.03, 0.03, 0.40, 0.62]
         elif kind == "target_lock":

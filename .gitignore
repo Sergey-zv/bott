@@ -10,6 +10,7 @@ __pycache__/
 .ultralytics/
 
 # Generated / heavy / session artifacts
+dist/
 diagnostics/
 recordings/
 training/

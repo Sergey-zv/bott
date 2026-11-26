@@ -1,0 +1,299 @@
+ArchBot — сборка для продажи по шагам (из папки проекта через cmd)
+=================================================================
+
+Это инструкция для ТЕБЯ (продавца). Покупателю она не нужна.
+Всё выполняется в чёрном окне командной строки (cmd).
+
+Обозначения:
+  строка без отступа с ">" — то, что ты вводишь и жмёшь Enter
+  строка ниже без ">"   — то, что должно появиться на экране (пример)
+
+
+ШАГ 0. ГДЕ ЛЕЖИТ ПРОЕКТ
+------------------------
+Папка проекта у тебя такая:
+
+  C:\Users\Andromeda\Documents\archeage-turtle-bot1
+
+Внутри должны быть файлы:  bot.py, controller.py, vision.py, config.json,
+make_sale_build.py, test_make_sale_build.py, папки models\, assets\, dataset\.
+
+Если папка называется иначе — дальше везде подставляй своё имя.
+
+
+ШАГ 1. ОТКРЫТЬ CMD СРАЗУ В ПАПКЕ ПРОЕКТА  (это главный трюк)
+-----------------------------------------------------------
+1) Открой папку проекта в Проводнике (Win+E, дойти до папки).
+2) Нажми на адресную строку Проводника (сверху, где путь) — она выделится.
+3) Набери там три буквы:   cmd
+4) Нажми Enter.
+
+Откроется чёрное окно, и оно УЖЕ находится в папке проекта.
+Никакие cd писать не надо.
+
+Проверка, что ты в правильной папке:
+
+> dir /b bot.py make_sale_build.py
+
+Ожидаемый ответ — два имени:
+
+  bot.py
+  make_sale_build.py
+
+Если пишет "File Not Found" — ты не в папке проекта. Закрой окно
+и повтори Шаг 1, либо перейди вручную:
+
+> cd /d "C:\Users\Andromeda\Documents\archeage-turtle-bot1"
+> dir /b bot.py
+
+Шпаргалка по cmd:  cd /d "путь" — перейти;  dir — что в папке;
+cls — очистить экран;  стрелка вверх — повторить прошлую команду.
+
+
+ШАГ 2. ПОЛОЖИТЬ СВЕЖИЕ ФАЙЛЫ В ПРОЕКТ
+------------------------------------
+Если я дал тебе новый bot_clean_2026-11-18_flat.zip — распакуй его
+ПОВЕРХ папки проекта (с заменой файлов). Проще всего: правой кнопкой
+по zip → «Извлечь всё» → укажи ту же папку проекта → «Да» на замену.
+
+Важно: config.json в архиве НЕ лежит. Твой рабочий config.json
+и папки models\, assets\, dataset\ остаются как были — их не трогай.
+
+
+ШАГ 3. ПРОВЕРИТЬ, ЧТО PYTHON В ПРОЕКТЕ ЕСТЬ
+-------------------------------------------
+В проекте есть своя папка .venv (виртуальное окружение), поэтому
+Python ставить заново не надо — вызываем его по полному пути.
+
+> .venv\Scripts\python.exe --version
+
+Ожидаемо:
+
+  Python 3.13.x
+
+Если пишет "The system cannot find the path specified" — папки .venv нет:
+
+> python -m venv .venv
+> .venv\Scripts\python.exe -m pip install --upgrade pip
+> .venv\Scripts\python.exe -m pip install -r requirements.txt
+
+(если requirements.txt нет — поставь те же пакеты, что уже стоят
+в твоём рабочем окружении).
+
+Необязательно, но удобно: активировать окружение один раз на всё окно:
+
+> .venv\Scripts\activate
+
+Тогда слева в приглашении появится (.venv), и дальше можно писать
+просто python вместо .venv\Scripts\python.exe. Дальше в инструкции
+я пишу полный путь — он работает всегда, даже без активации.
+
+
+ШАГ 4. ПРОГНАТЬ ТЕСТЫ  (1 секунда, обязательно)
+-----------------------------------------------
+> .venv\Scripts\python.exe -m unittest test_make_sale_build -v
+
+Ожидаемый конец вывода:
+
+  Ran 27 tests in 0.2s
+  OK
+
+Если увидел FAILED — сборку пока не делай, пришли мне вывод сюда.
+
+Необязательно, но полезно проверить и остальные тесты:
+
+> .venv\Scripts\python.exe -m unittest test_make_sale_build test_timelock test_timelock_reinstall test_portable_fingerprint
+
+Хороший ответ:  Ran 53 tests ... OK
+
+
+ШАГ 5. СОБРАТЬ СБОРКУ НА 60 МИНУТ
+---------------------------------
+> .venv\Scripts\python.exe make_sale_build.py --minutes 60
+
+Что происходит: скрипт берёт твой рабочий проект, отбрасывает файлы
+для продавца (Diagnostika.cmd, trial.cmd, doctor.py, README.md,
+pc_check.py), переводит .py в .pyc, вшивает встроенный Python,
+пишет инструкции и упаковывает всё в dist\.
+
+Сборка занимает 1-3 минуты. Признак успеха в конце:
+
+  [+] убрано из сборки (только для продавца): Diagnostika.cmd, trial.cmd, README.md, pc_check.py
+    [ok] есть *.pyc
+    [ok] есть КАК_ЗАПУСТИТЬ.txt
+    [ok] есть HOW_TO_RUN.txt
+  Готово: dist\ArchBot-60m
+
+Папка сборки:  dist\ArchBot-60m\
+Архив для покупателя:  dist\ArchBot-60m.zip
+
+Срок можно задавать по-разному:
+  --minutes 60    1 час
+  --hours 24      24 часа
+  --days 7        7 дней
+
+Если хватает процессора и не нужна CUDA — добавь --cuda только когда
+правда нужна сборка с CUDA (torch ~2.5 ГБ, сборка идёт долго).
+
+
+ШАГ 6. ПРОВЕРИТЬ, ЧТО ПОЛУЧИЛОСЬ
+--------------------------------
+6.1 Что лежит в сборке:
+
+> dir /b dist\ArchBot-60m
+
+Ожидаемо (главное):
+
+  ArchBot.cmd        запуск бота
+  evaluate.cmd       проверка распознавания (при смене настроек игры)
+  srok.cmd           сколько осталось
+  proverka.cmd       отчёт для покупателя, если что-то не работает
+  install.cmd        установка в папку пользователя + ярлык
+  КАК_ЗАПУСТИТЬ.txt  инструкция (русский + английский)
+  HOW_TO_RUN.txt     инструкция (только английский)
+  СРОК.txt           срок и build_id этой сборки
+  config.json        настройки (уже откалиброваны под его игру)
+  bot.py evaluate.py точки входа
+  *.pyc              остальной код, спрятанный от покупателя
+  models\ assets\ dataset\ diagnostics\ runtime\
+                     модель, картинки, калибровка и встроенный Python
+
+6.2 Что .py файлов почти нет (код спрятан в .pyc):
+
+> dir /b dist\ArchBot-60m\*.py
+
+Ожидаемо — ровно 2 файла:
+
+  bot.py
+  evaluate.py
+
+Всё остальное должно быть .pyc (controller.pyc, vision.pyc, timelock.pyc...).
+Если видишь там controller.py, vision.py, world.py — сборка не спрятала код,
+пересобери её с нуля.
+
+6.3 Сроки: сборка ещё не активирована.
+
+> dist\ArchBot-60m\srok.cmd
+
+Ожидаемо (числа — твой срок):
+
+  build: AB20261119-60m-8975ea
+  state: ok
+  ещё не активирована: срок 1 ч 0 мин начнётся при первом запуске
+
+Слово «ещё не активирована» — самое важное: значит срок не сожжён.
+srok.cmd безопасен, он НЕ активирует сборку.
+
+6.4 Инструкция для покупателя на месте и на двух языках:
+
+> type dist\ArchBot-60m\КАК_ЗАПУСТИТЬ.txt
+
+Внутри сначала русский текст, ниже полоса-разделитель и ENGLISH VERSION BELOW.
+
+6.5 Ничего лишнего для продавца не затесалось:
+
+> dir /b dist\ArchBot-60m\Diagnostika.cmd dist\ArchBot-60m\trial.cmd
+
+Ожидаемо: "File Not Found" (это хорошо, значит файлов нет).
+
+6.6 Внутри архива есть встроенный Python:
+
+> tar -tf dist\ArchBot-60m.zip | findstr runtime\python\python.exe
+
+Ожидаемо:  runtime/python/python.exe
+
+
+ВАЖНО: НЕ ЗАПУСКАЙ  dist\ArchBot-60m\ArchBot.cmd
+------------------------------------------------
+Он создаст папку license\ и сожжёт срок этой сборки — покупателю
+достанется уже активированная копия.
+
+Если всё-таки запустил, лечится так:
+
+> rmdir /s /q dist\ArchBot-60m\license
+> del dist\ArchBot-60m.zip
+> .venv\Scripts\python.exe make_sale_build.py --zip-only dist\ArchBot-60m
+
+(--zip-only только пакует заново, ничего не собирая заново.)
+
+
+ШАГ 7. СДЕЛАТЬ ВТОРУЮ СБОРКУ НА ДРУГОЙ СРОК (быстро)
+----------------------------------------------------
+Если нужна такая же сборка, но на 120 минут — не собирай всё заново:
+
+> .venv\Scripts\python.exe make_sale_build.py --clone dist\ArchBot-60m --minutes 120 --out dist\ArchBot-120m
+
+Появится dist\ArchBot-120m\ и dist\ArchBot-120m.zip со своим сроком,
+своим build_id и уже правильными инструкциями («2 ч 0 мин»).
+Занимает секунды.
+
+
+ШАГ 8. ЧТО ОТПРАВИТЬ ПОКУПАТЕЛЮ
+-------------------------------
+Отправляй ТОЛЬКО архив:
+
+  dist\ArchBot-60m.zip
+
+Не папку dist\ArchBot-60m целиком (в ней могут быть мусорные файлы
+и она тяжелее), не отдельные cmd-файлы.
+
+Размер архива нормальный 40-120 МБ (если собирал с --cuda — больше).
+Если архив 0 КБ — см. таблицу ошибок ниже.
+
+
+ТАБЛИЦА ОШИБОК И ЧТО ВВОДИТЬ
+----------------------------
+1) "'python' не является внутренней или внешней командой"
+   Значит Python не в PATH. Всегда вызывай так:
+   > .venv\Scripts\python.exe make_sale_build.py --minutes 60
+
+2) "The system cannot find the path specified" на .venv\Scripts\python.exe
+   Нет окружения .venv:
+   > python -m venv .venv
+   > .venv\Scripts\python.exe -m pip install -r requirements.txt
+
+3) Архив dist\ArchBot-60m.zip получился 0 КБ
+   > del dist\ArchBot-60m.zip
+   > .venv\Scripts\python.exe make_sale_build.py --zip-only dist\ArchBot-60m
+
+4) ModuleNotFoundError: No module named 'timelock'
+   Сборка битая (в _pth нет ".."). Пересобери с нуля:
+   > rmdir /s /q dist\ArchBot-60m
+   > .venv\Scripts\python.exe make_sale_build.py --minutes 60
+
+5) UnboundLocalError: total
+   Ты запустил --clone на недоделанной папке. Собери папку полностью
+   (Шаг 5) и потом клонируй.
+
+6) Тест упал (FAILED)
+   Ничего не пересобирай. Пришли мне:
+   > .venv\Scripts\python.exe -m unittest test_make_sale_build -v > test_otchet.txt 2>&1
+   Файл test_otchet.txt приложи в чат.
+
+7) Кракозябры в инструкции после распаковки у покупателя
+   Не лечи руками: файлы пишутся в UTF-8 с BOM, это правильно.
+   Пересобери сборку:  --minutes 60, потом --zip-only если надо.
+
+
+КОРОТКАЯ ШПАРГАЛКА (всё вместе, копировать по одной строке)
+-----------------------------------------------------------
+> cd /d "C:\Users\Andromeda\Documents\archeage-turtle-bot1"
+> .venv\Scripts\python.exe -m unittest test_make_sale_build
+> .venv\Scripts\python.exe make_sale_build.py --minutes 60
+> dist\ArchBot-60m\srok.cmd
+> dir /b dist\ArchBot-60m
+
+Итог: покупателю уходит  dist\ArchBot-60m.zip
+
+
+ПАМЯТКА ПРО ДИСК
+----------------
+Сборка с встроенным Python занимает место. После продажи старые
+сборки можно удалять:
+
+> rmdir /s /q dist\ArchBot-120m
+
+Кэш распакованных пакетов (.build_cache) удалять не нужно — он
+экономит время при следующей сборке:
+
+> dir /b .build_cache

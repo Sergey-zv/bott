@@ -366,28 +366,49 @@ class StateTests(unittest.TestCase):
 
     def test_knife_list_without_spares_stops(self):
         self.bot.transition("KNIFE_SLOT", 1)
-        for t in (2, 3, 4):
+        # Сначала settle-окно (сетка ножей ещё рисуется), потом stable_frames
+        # подтверждений пустоты — поэтому смотрим несколько кадров.
+        action = None
+        for t in (2, 3, 4, 5, 6):
             action = self.bot.step(Observation(equipment=True, knife_list=True), t)
+            if action.kind == "stop":
+                break
         self.assertEqual(action.kind, "stop")
         self.assertIn("No spare", self.bot.reason)
 
-    def test_menu_timeout(self):
-        self.bot.transition("KNIFE_OPEN", 1)
-        self.assertEqual(self.bot.step(Observation(), 7).kind, "stop")
+    def test_menu_timeout_returns_to_farming(self):
+        # Меню не открылось, но нож на месте: сессию не убиваем, возвращаемся к поиску.
+        # menu_timeout задаём явно: в config.json пользователя он может быть больше.
+        self.bot = Controller({**config(), "menu_timeout": 8.0})
+        self.bot.transition("KNIFE_OPEN", 1, 1.0)
+        self.bot.step(world(), 12.0)
+        self.assertEqual(self.bot.state, "SEARCH")
+
+    def test_menu_timeout_stops_when_knife_missing(self):
+        # Ножа реально нет, а меню не поддалось -> остановка с понятной причиной.
+        self.bot = Controller({**config(), "menu_timeout": 8.0})
+        self.bot.transition("KNIFE_OPEN", 1, 1.0)
+        action = self.bot.step(world(missing_knife=True), 12.0)
+        self.assertEqual(action.kind, "stop")
+        self.assertIn("нож", action.value)
 
     def test_knife_open_retries_equipment_key_and_recovers(self):
+        self.bot = Controller({**config(), "knife_open_retry_seconds": 2.5,
+                               "knife_open_max_retries": 2})
         self.bot.transition("KNIFE_OPEN", 0.0, 1.0)
-        # Before 1.6s: waits without spamming I.
+        # Интервал ретрая поднят с 1.6 до 2.5 с: на медленном ПК второй I закрывал окно.
         self.assertEqual(self.bot.step(world(missing_knife=True), 1.2).kind, "release")
-        # At 1.7s: game missed first I tap -> retries I!
-        retry = self.bot.step(world(missing_knife=True), 1.7)
+        self.assertEqual(self.bot.step(world(missing_knife=True), 2.0).kind, "release")
+        retry = self.bot.step(world(missing_knife=True), 2.6)
         self.assertEqual((retry.kind, retry.value), ("tap", "I"))
         # Equipment opens -> clicks knife slot cleanly.
-        click = self.bot.step(Observation(equipment=True), 2.6)
+        click = self.bot.step(Observation(equipment=True), 3.5)
         self.assertEqual(click.kind, "click")
         self.assertEqual(self.bot.state, "KNIFE_SLOT")
 
     def test_full_knife_flow(self):
+        # knife_slot_settle_seconds задаём явно: в config.json его можно поднять до 2.5+
+        self.bot = Controller({**config(), "knife_slot_settle_seconds": 1.5})
         self.bot.transition("KNIFE_OPEN", 0)
         steps = [
             (1, Observation(equipment=True), "click"),

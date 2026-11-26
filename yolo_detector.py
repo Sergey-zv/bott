@@ -1,4 +1,12 @@
 """Local YOLO turtle detection. No template fallback and no COCO class substitution."""
+import warnings
+
+# Тишина в консоли: ultralytics пишет «half is deprecated» через logging, а не через
+# warnings, поэтому фильтры живут в quiet_warnings.py и закрывают оба канала.
+import quiet_warnings
+
+quiet_warnings.apply()
+
 import math
 import os
 from pathlib import Path
@@ -66,6 +74,10 @@ class YoloDetector:
             model_factory = YOLO
         elif self.device == "auto":
             self.device = "cpu"
+        # FP16 на видеокарте: вдвое меньше видеопамяти и примерно вдвое быстрее.
+        # На CPU half не поддерживается, поэтому там всегда False.
+        want_half = bool(settings.get("half", True))
+        self.half = want_half and str(self.device) != "cpu"
         self.model = model_factory(str(self.weights), task="detect")
         if getattr(self.model, "task", None) != "detect":
             raise ValueError("The checkpoint must be an object detection model")
@@ -87,7 +99,7 @@ class YoloDetector:
         results = self.model.predict(
             source=np.ascontiguousarray(source), conf=self.confidence, iou=self.iou,
             imgsz=self.imgsz, device=self.device, classes=self.class_ids,
-            max_det=self.max_det, verbose=False, save=False,
+            max_det=self.max_det, half=self.half, verbose=False, save=False,
         )
         if len(results) != 1:
             raise RuntimeError("Expected exactly one YOLO result for one frame")

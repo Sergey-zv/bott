@@ -36,6 +36,17 @@ class Controller:
         self.harvest_attempts = 0
         self.last_target_seen = 0
         self.last_camera_turn_at = None
+        # Плавный подъём камеры после добычи: см. _request_camera_lift / _camera_lift_step
+        self.camera_lift = None
+        # Мягкие потери цели в бою: см. fail_attack_target
+        self.attack_lost_since = -1e9
+        self.attack_lost_retries = 0
+        # Рывки камерой, когда игровой экран не распознан (см. ветку unknown)
+        self.lost_nudges = 0
+        # Полный оборот в SEARCH без цели: сколько уже повернули и сколько раз поднимали
+        # камеру. См. блок поиска в SEARCH (search_scan_360_counts / search_circle_lift_max).
+        self.search_scan_counts = 0
+        self.search_lifts = 0
         self.last_seen_side = 1
         self.loot_last_seen = 0
         self.loot_arrived_since = None
@@ -75,12 +86,26 @@ class Controller:
         self.loot_walked = False
         self.loot_harvest_bounces = 0
         self.knife_open_retries = 0
+        self.knife_slot_clicks = 0
+        self.knife_slot_click_at = None
+        self.blind_since = None
         self.exit_streak = 0
         self.exit_cooldown_until = -100.0
         self.next_mmb_at = -100.0
         self.mmb_attempts = 0
+        self.mmb_tap_at = None
+        self.mmb_failed_taps = 0
         self.attack_saw_lock = False
         self.no_lock_streak = 0
+        # Anti-stall / anti-overshoot bookkeeping for walking and combat (see _move_toward).
+        self.turn_progress_abs = None
+        self.turn_progress_at = None
+        self.approach_best_w = 0.0
+        self.approach_best_at = None
+        self.attack_close_steps = 0
+        self.attack_reach_steps = 0
+        self.attack_contact_at = None
+        self.attack_last_box = None
 
     def transition(self, state, now, delay=0):
         prev_state = self.state
@@ -117,11 +142,26 @@ class Controller:
         self.approach_last_y2 = 0.0
         self.approach_overshoot_recovered = False
         self.scan_settle_remaining = 0
+        self.turn_progress_abs = None
+        self.turn_progress_at = None
         if state == "SEARCH":
             self.engagement_id = None
             self.last_camera_turn_at = None
             self.exit_streak = 0
+            # Новая серия поиска: оборот начинаем считать заново
+            self.search_scan_counts = 0
+            self.search_lifts = 0
             self.mmb_attempts = 0
+            self.mmb_failed_taps = 0
+            self.mmb_tap_at = None
+        if state == "APPROACH":
+            # Every approach is its own engagement: give MMB a fresh lock budget and a fresh
+            # progress window instead of carrying exhausted counters across targets.
+            self.approach_best_w = 0.0
+            self.approach_best_at = None
+            self.mmb_attempts = 0
+            self.mmb_failed_taps = 0
+            self.mmb_tap_at = None
         if state != "ATTACK":
             self.lock_lost_since = None
             self.lock_return_frames = 0
@@ -133,11 +173,23 @@ class Controller:
             self.last_attack_target = None
             self.attack_saw_lock = False
             self.no_lock_streak = 0
+            self.attack_close_steps = 0
+            self.attack_reach_steps = 0
+            self.attack_contact_at = now
+            self.attack_last_box = None
+            self.mmb_attempts = 0
+            self.mmb_failed_taps = 0
+            self.mmb_tap_at = None
         if state not in ("HARVEST", "HARVEST_CONFIRM", "LOOT"):
             self.harvest_attempts = 0
             self.loot_harvest_bounces = 0
         if state == "KNIFE_OPEN":
             self.knife_open_retries = 0
+        if state == "KNIFE_SLOT":
+            # Клик по слоту мог быть уже отправлен в момент перехода (см. menu_step):
+            # считаем это нулевой попыткой, ретраи — только если список не открылся.
+            self.knife_slot_clicks = 0
+            self.knife_slot_click_at = now
         return Action("release")
 
     def stop(self, reason):
@@ -151,6 +203,103 @@ class Controller:
             return self.stop(reason)
         self.last_scan = -100
         return self.transition("SEARCH", now, 0.5)
+
+    def fail_attack_target(self, now, reason):
+        """Цель потеряна во время боя: сначала пробуем найти её снова.
+
+        Раньше первая же потеря цели в атаке увеличивала счётчик провалов, и после
+        max_failures бот вставал с «Target lost during attack». На практике это обычное
+        дело: черепаха ушла за куст, камера качнулась, промелькнул HUD. Теперь таких
+        «мягких» потерь разрешено attack_lost_max_retries за attack_lost_window_seconds,
+        и только потом это считается настоящим провалом.
+        """
+        window = float(self.c.get("attack_lost_window_seconds", 45.0))
+        limit = int(self.c.get("attack_lost_max_retries", 2))
+        if now - self.attack_lost_since > window:
+            self.attack_lost_since = now
+            self.attack_lost_retries = 0
+        if self.attack_lost_retries < limit:
+            self.attack_lost_retries += 1
+            self.attack_held = 0.0
+            self.last_scan = -100
+            self.transition("SEARCH", now, 0.3)
+            return Action("release")
+        return self.fail_target(now, reason)
+
+    def _request_camera_lift(self, now):
+        """Запомнить, что после добычи нужно плавно приподнять камеру.
+
+        Камера после разделки смотрит вниз на тушу, поэтому следующую черепаху бот
+        ищет «под ногами» и теряет время. Подъём делается несколькими короткими
+        движениями мыши, чтобы картинка не дёргалась.
+        """
+        if not self.c.get("camera_lift_after_harvest", True):
+            return
+        steps = max(1, int(self.c.get("camera_lift_steps", 4)))
+        total = float(self.c.get("camera_lift_pixels", 60))
+        self.camera_lift = {
+            "left": steps,
+            "step": max(1, int(round(total / steps))),
+            "at": now + float(self.c.get("camera_lift_delay_seconds", 1.2)),
+        }
+
+    def _search_circle_step(self, turned_pixels):
+        """Один полный оборот в SEARCH без цели — поднимаем камеру выше.
+
+        Идея: черепахи хорошо видны сверху. Если бот прокрутился на 360 градусов
+        (search_scan_360_counts пикселей) и не нашёл ни одной, он смотрит слишком
+        низко — поднимаем взгляд на lost_camera_lift_pixels (по умолчанию 290).
+        Через search_circle_lift_max таких подъёмов камера уже смотрит в небо,
+        поэтому следующий оборот опускает её обратно (качели вверх-вниз).
+        """
+        if not self.c.get("search_circle_lift", True):
+            return None
+        lift = abs(int(self.c.get("lost_camera_lift_pixels", 290)))
+        if not lift:
+            return None
+        self.search_scan_counts += turned_pixels
+        full_circle = int(self.c.get("search_scan_360_counts", 3600))
+        if full_circle <= 0 or self.search_scan_counts < full_circle:
+            return None
+        self.search_scan_counts = 0
+        max_lifts = max(1, int(self.c.get("search_circle_lift_max", 2)))
+        up = -1 if self.c.get("camera_lift_up", True) else 1
+        self.search_lifts += 1
+        if self.search_lifts <= max_lifts:
+            return Action("move", (0, up * lift))
+        # Хватит смотреть в небо: возвращаем камеру на прежний уровень
+        self.search_lifts = 0
+        return Action("move", (0, -up * lift))
+
+    def _camera_lift_step(self, obs, now):
+        """Выдать очередной шаг подъёма камеры или None, если поднимать нечего.
+
+        Важно: после добычи бот обычно уходит в LOOT (собирает лут) и только потом в
+        SEARCH. Раньше задача отменялась сразу на входе в LOOT, поэтому камера не
+        поднималась вовсе — теперь в LOOT просто ждём и поднимаем в SEARCH.
+        """
+        lift = self.camera_lift
+        if lift is None:
+            return None
+        if obs.enemy_hp or obs.busy or obs.harvest or self.state == "STOPPED":
+            # Реальная помеха: бой или новая разделка — подъём отменяем, чтобы не сбить прицел.
+            self.camera_lift = None
+            return None
+        max_wait = float(self.c.get("camera_lift_max_wait_seconds", 12.0))
+        if now - lift["at"] > max_wait:
+            self.camera_lift = None        # слишком долго не доходили до SEARCH
+            return None
+        if self.state != "SEARCH":
+            return None                    # ждём, пока соберётся лут
+        if now < lift["at"]:
+            return None
+        lift["left"] -= 1
+        lift["at"] = now + float(self.c.get("camera_lift_step_seconds", 0.09))
+        if lift["left"] <= 0:
+            self.camera_lift = None
+        self.last_camera_turn_at = now
+        sign = -1 if self.c.get("camera_lift_up", True) else 1
+        return Action("move", (0, sign * int(lift["step"])))
 
     def confirmed(self, flag):
         self.stable = self.stable + 1 if flag else 0
@@ -265,7 +414,21 @@ class Controller:
         return None
 
     def _try_mmb_lock(self, obs, target, now, allow_turtle_lock=False):
-        if self._is_camera_locked(obs) or now < self.next_mmb_at:
+        if self._is_camera_locked(obs):
+            self.mmb_tap_at = None
+            return None
+        # Verify the previous tap: if the game never switched to the locked reticle, retry soon
+        # instead of waiting the full cooldown (a tap eaten by the window/animation used to
+        # burn 1.6s of the engagement and often the whole lock budget).
+        verify = float(self.c.get("mmb_verify_seconds", 0.9))
+        if self.mmb_tap_at is not None and now - self.mmb_tap_at >= verify:
+            self.mmb_tap_at = None
+            self.mmb_failed_taps += 1
+            fast = self.mmb_failed_taps <= int(self.c.get("mmb_fast_retries", 3))
+            retry = float(self.c.get("mmb_retry_seconds", 0.6) if fast
+                          else self.c.get("mmb_cooldown_seconds", 1.6))
+            self.next_mmb_at = min(self.next_mmb_at, now + retry)
+        if now < self.next_mmb_at:
             return None
         has_soft = self._soft_reticle_for_target(obs, target) is not None
         if not has_soft:
@@ -278,15 +441,26 @@ class Controller:
                     or self._is_recently_killed(target, now)
                     or (not obs.enemy_hp and self._green_near_target(obs, target))):
                 return None
-            width, _ = self._frame_size()
+            width, height = self._frame_size()
             w_frac = target.box[2] / width
             dx = abs(target.center[0] - width * 0.5)
-            aim_tol = width * float(self.c.get("mmb_aim_tolerance", 0.28))
+            dy = abs(target.center[1] - height * 0.5)
+            # First taps keep the wide cone (the game accepts a lock with the turtle near the
+            # reticle). But once a tap failed to produce a visible lock, aim precisely before
+            # tapping again: firing MMB at a 300px offset just burns the attempt budget.
+            recenter = self.mmb_attempts >= int(self.c.get("mmb_recenter_after_attempts", 7))
+            if recenter:
+                aim_tol = width * float(self.c.get("mmb_recenter_tolerance", 0.10))
+                aim_tol_y = height * float(self.c.get("mmb_recenter_tolerance_y", 0.16))
+            else:
+                aim_tol = width * float(self.c.get("mmb_aim_tolerance", 0.28))
+                aim_tol_y = height * float(self.c.get("mmb_lock_tolerance_y", 0.35))
             min_w = float(self.c.get("mmb_min_width_fraction", 0.018))
-            if dx > aim_tol or w_frac < min_w:
+            if dx > aim_tol or dy > aim_tol_y or w_frac < min_w:
                 return None
         self.next_mmb_at = now + float(self.c.get("mmb_cooldown_seconds", 1.6))
         self.mmb_attempts += 1
+        self.mmb_tap_at = now
         self.last_camera_turn_at = now
         return Action("mouse_tap", "middle", 0.05)
 
@@ -314,11 +488,32 @@ class Controller:
             or (obs.target_lock and require_lock)
         )
 
-    def _move_toward(self, point, now, allow_walk=True, cone_fraction=None, pulse=None, keep_held=True):
+    def _move_toward(self, point, now, allow_walk=True, cone_fraction=None, pulse=None,
+                     keep_held=True, walk_assist=False):
         width, _ = self._frame_size()
         dx, _, mdx, mdy = self._aim_delta(point)
         cone = self.c.get("steer_cone_fraction", 0.22) if cone_fraction is None else cone_fraction
         steer_cone = width * cone
+        walk_pulse = self.c["approach_pulse"] if pulse is None else pulse
+        if allow_walk and walk_assist and abs(dx) > steer_cone:
+            # 1) Turning strictly in place meant execute() released W for a pure camera turn and
+            #    re-pressed it next frame: the character stuttered instead of running up to target.
+            #    Keep W held and steer inside the same action while the error is still walkable.
+            abs_dx = abs(dx)
+            if self.turn_progress_abs is None or abs_dx <= self.turn_progress_abs - 15:
+                self.turn_progress_abs = abs_dx
+                self.turn_progress_at = now
+            # 2) If the camera turn does not shrink the aim error (wrong mouse gain, overshoot
+            #    oscillation, edge of the map), walking is better than spinning forever.
+            stalled = (self.turn_progress_at is not None
+                       and now - self.turn_progress_at >= float(self.c.get("turn_stall_seconds", 0.9)))
+            walk_cone = width * float(self.c.get("walk_steer_cone_fraction", 0.30))
+            if abs_dx <= walk_cone or stalled:
+                steer = self._steer_delta(point)
+                if steer is not None:
+                    self.last_camera_turn_at = now
+                    return Action("hold", self.c["forward_key"], walk_pulse,
+                                  steer=steer, keep_held=keep_held)
         if abs(dx) > steer_cone or not allow_walk:
             if mdx or mdy:
                 self.last_camera_turn_at = now
@@ -330,7 +525,7 @@ class Controller:
         return Action(
             "hold",
             self.c["forward_key"],
-            self.c["approach_pulse"] if pulse is None else pulse,
+            walk_pulse,
             steer=steer,
             keep_held=keep_held,
         )
@@ -345,9 +540,45 @@ class Controller:
         valid_hp = ("healthy", "hidden") if stop_low_hp else ("healthy", "low", "hidden")
         world_ready = (obs.world_visible and obs.health_state in valid_hp
                        and not obs.equipment and not obs.knife_list)
-        if not menu_state and not world_ready:
+        # [F] «Разделать тушу» / «Отмена» — это положительное доказательство игрового экрана:
+        # во время разделки камера направлена вниз, и компас с полосой HP бывают перекрыты
+        # интерфейсом (прогресс-бар, всплывающая панель, блик неба). Раньше одиночная потеря
+        # компаса на недолгие 4.5 с убивала ВСЮ сессию прямо посреди разделки, хотя промпт был
+        # уверенно виден (harvest=0.57) и бот даже не успевал нажать F.
+        prompt_world = bool(obs.harvest or obs.busy) and not obs.equipment and not obs.knife_list
+        # Второе доказательство игрового экрана: YOLO уверенно нашла черепаху. На рабочем столе,
+        # в меню и в чужом окне черепах нет, поэтому детекция >= порога означает «это игра».
+        # Спасает LOOT/SEARCH, где камера смотрит вниз, компас перекрыт (в логе compass=0.33)
+        # и бот умирал через 4.5 с, хотя цель видна с score=0.89.
+        evidence_min = float(self.c.get("world_evidence_min_score", 0.55))
+        detected_world = (bool(obs.turtles)
+                          and max(target.score for target in obs.turtles) >= evidence_min
+                          and not obs.equipment and not obs.knife_list)
+        screen_alive = prompt_world or detected_world
+        # Страховка: даже при живом доказательстве (промпт/детекция) бесконечно «слепнуть»
+        # нельзя — если компас не вернулся за unknown_hard_timeout, останавливаемся.
+        if world_ready:
+            self.blind_since = None
+            self.lost_nudges = 0
+        elif screen_alive and not menu_state:
+            self.blind_since = now if self.blind_since is None else self.blind_since
+            hard = float(self.c.get("unknown_hard_timeout", 45.0))
+            if now - self.blind_since > hard:
+                self.blind_since = None
+                return self.stop(
+                    f"Мир не виден {hard:.0f} с подряд (компас не восстанавливается) — "
+                    f"проверь, не свернули ли игру")
+        keep_fsm = screen_alive and self.state in (
+            "SEARCH", "APPROACH", "ATTACK", "LOOT", "HARVEST", "HARVEST_CONFIRM")
+        if not menu_state and not world_ready and not keep_fsm:
             self.stable = 0
             self.previous_target = None
+            if screen_alive:
+                # Мир не подтверждён компасом, но есть независимое доказательство (промпт
+                # разделки или уверенная детекция черепахи): это перекрытый HUD, а не потеря
+                # экрана. Ждём возврата компаса, но не копим таймер до stop.
+                self.unknown_since = None
+                return Action("release")
             if self.state == "ATTACK":
                 self.lock_lost_since = now if self.lock_lost_since is None else self.lock_lost_since
                 self.lock_return_frames = 0
@@ -360,9 +591,16 @@ class Controller:
             timeout = max(float(self.c["unknown_timeout"]), 8.5) if hp_visible else float(self.c["unknown_timeout"])
             if now - self.unknown_since > timeout:
                 return self.stop("Game screen is not positively recognized")
-            if hp_visible and (now - self.unknown_since) >= 1.5 and (now - self.last_scan) >= 1.2:
+            if (now - self.unknown_since) >= 1.5 and (now - self.last_scan) >= 1.2:
                 self.last_scan = now
                 self.last_camera_turn_at = now
+                self.lost_nudges += 1
+                if self.lost_nudges % 2 == 1:
+                    # Чаще всего компас «пропадает» не из-за глюка, а потому что камера
+                    # смотрит в землю (например, осталась вниз после разделки). Тогда
+                    # крутить по горизонтали бесполезно — поднимаем взгляд.
+                    lift = int(self.c.get("lost_camera_lift_pixels", 180))
+                    return Action("move", (0, -lift))
                 direction = int(self.c.get("scan_direction", 1))
                 direction = direction if direction in (-1, 1) else self.last_seen_side
                 return Action("move", (240 * direction, 0))
@@ -407,6 +645,11 @@ class Controller:
 
         if now < self.next_at and not took_damage:
             return Action("release")
+
+        # Плавный подъём камеры после добычи (несколько коротких движений мыши вверх).
+        lift_action = self._camera_lift_step(obs, now)
+        if lift_action is not None:
+            return lift_action
 
         if menu_state:
             return self.menu_step(obs, now)
@@ -491,6 +734,7 @@ class Controller:
                     return self.fail_target(now, "Harvest did not complete")
                 if self.confirmed(not obs.harvest):
                     self.harvests += 1
+                    self._request_camera_lift(now)
                     self.failures = 0
                     self._record_recent_kill(obs.turtle or self.last_attack_target, now, ttl=6.0)
                     delay = 0.35 if (obs.green and obs.green_center is not None) else 0.85
@@ -725,11 +969,23 @@ class Controller:
                 self.scan_settle_remaining = int(self.c.get("scan_settle_frames", 1))
                 fixed_dir = int(self.c.get("scan_direction", 0))
                 direction = fixed_dir if fixed_dir in (-1, 1) else self.last_seen_side
-                return Action("move", (self.c["scan_step"] * direction, 0))
+                step = int(self.c["scan_step"])
+                lift_action = self._search_circle_step(abs(step))
+                if lift_action is not None:
+                    return lift_action
+                return Action("move", (step * direction, 0))
             return Action("release")
 
         if self.state == "APPROACH":
-            if now - self.entered > self.c["approach_timeout"]:
+            # Approach is allowed to outlive approach_timeout only while the turtle is really
+            # getting closer (distant targets on a slow laptop used to trigger a false "Cannot
+            # approach a target" and a re-scan loop instead of simply walking up to the turtle).
+            progress_window = float(self.c.get("approach_progress_window_seconds", 3.0))
+            closing = (self.approach_best_at is not None
+                       and (now - self.approach_best_at) <= progress_window)
+            hard_cap = float(self.c.get("approach_max_seconds", 40.0))
+            if now - self.entered > hard_cap or (
+                    now - self.entered > self.c["approach_timeout"] and not closing):
                 return self.fail_target(now, "Cannot approach a target")
             if obs.harvest and not obs.enemy_hp and now >= self.under_attack_until:
                 return self.transition("HARVEST_CONFIRM", now)
@@ -788,6 +1044,11 @@ class Controller:
             y2_frac = (target.box[1] + target.box[3]) / height
             self.approach_last_w = w_frac
             self.approach_last_y2 = y2_frac
+            # Remember the best (closest) view of the target: the approach deadline is only
+            # enforced while we actually stop gaining ground.
+            if w_frac >= self.approach_best_w + 0.008:
+                self.approach_best_w = w_frac
+                self.approach_best_at = now
             in_range = self._target_in_attack_range(obs, target)
             if in_range:
                 if camera_locked or abs(dx) <= attack_aim_tol or (obs.target_lock and require_lock):
@@ -816,12 +1077,13 @@ class Controller:
                     close_pulse = float(self.c.get("approach_close_pulse", 0.14))
                     act = Action("hold", self.c["forward_key"], close_pulse, keep_held=False)
             elif w_frac < 0.095 and y2_frac < 0.50:
-                act = self._move_toward(target.center, now, allow_walk=True)
+                act = self._move_toward(target.center, now, allow_walk=True, walk_assist=True)
             else:
                 # Medium/close approach braking zone: discrete non-held steps so slow YOLO
                 # inference (~400ms) never sprints straight past the turtle!
                 close_pulse = float(self.c.get("approach_close_pulse", 0.14))
-                act = self._move_toward(target.center, now, allow_walk=True, pulse=close_pulse, keep_held=False)
+                act = self._move_toward(target.center, now, allow_walk=True, pulse=close_pulse,
+                                        keep_held=False, walk_assist=True)
             if act.kind == "hold" and act.value == self.c["forward_key"]:
                 self.approach_walked = True
             return act
@@ -895,6 +1157,61 @@ class Controller:
                 return Action("release")
             if target is not None or obs.enemy_hp or active_bite or camera_locked:
                 self.last_target_seen = now
+            # --- Contact tracking: swinging at a turtle from just outside melee reach deals no
+            # damage, so the fight dragged on until attack_timeout (22s) while the bot kept
+            # clicking empty air. Track any evidence of a landed hit and close the gap instead.
+            if target is not None:
+                if (obs.enemy_hp or active_bite or obs.harvest
+                        or (obs.green and obs.green_center is not None)):
+                    self.attack_contact_at = now
+                elif self.attack_last_box is not None:
+                    px, py, pw, ph = self.attack_last_box
+                    bx, by, bw, bh = target.box
+                    pcx, pcy = px + pw * 0.5, py + ph * 0.5
+                    ccx, ccy = bx + bw * 0.5, by + bh * 0.5
+                    if abs(bw - pw) >= 5 or abs(ccy - pcy) >= 8 or abs(ccx - pcx) >= 8:
+                        self.attack_contact_at = now
+                self.attack_last_box = target.box
+            no_progress = float(self.c.get("attack_no_progress_seconds", 4.0))
+            reach_max = int(self.c.get("attack_reach_steps_max", 3))
+            if (target is not None and reach_max > 0
+                    and self.attack_contact_at is not None
+                    and now - self.attack_contact_at >= no_progress
+                    and not obs.enemy_hp and not active_bite
+                    and self.attack_reach_steps < reach_max):
+                self.attack_reach_steps += 1
+                self.attack_contact_at = now
+                steer = None if camera_locked else self._steer_delta(target.center)
+                if steer is not None:
+                    self.last_camera_turn_at = now
+                step = min(0.30, float(self.c.get("attack_reach_step", 0.18)))
+                return Action("hold", self.c["forward_key"], step, steer=steer, keep_held=False)
+            # --- Hard cap on a single ATTACK state: never keep swinging for the whole
+            # attack_timeout when nothing indicates a live fight (no enemy HP bar, no bites and
+            # already in melee range). Bounded, self-correcting: LOOT/SEARCH re-evaluate the world.
+            hard_fight = obs.enemy_hp or active_bite
+            w_frac_now = target.box[2] / width if target is not None else 0.0
+            y2_frac_now = (target.box[1] + target.box[3]) / height if target is not None else 0.0
+            deep_melee = (w_frac_now >= float(self.c.get("attack_width_fraction", 0.165))
+                          and y2_frac_now >= float(self.c.get("attack_min_y2", 0.50)))
+            attack_cap = float(self.c.get("attack_max_seconds", 5.0))
+            if hard_fight:
+                attack_cap *= 2.0
+            elif deep_melee:
+                attack_cap *= 1.4
+            if self.attack_held >= attack_cap:
+                # Short TTL: if it turns out the turtle is still alive, the next SEARCH frame
+                # may re-engage it immediately instead of blacklisting it for 8 seconds.
+                self._record_recent_kill(kill_target, now, ttl=2.5)
+                self._clear_combat_threat(obs)
+                green_pos = obs.green_center if (obs.green and obs.green_center is not None) else None
+                if green_pos is not None or deep_melee:
+                    self.transition("LOOT", now)
+                    if green_pos is not None:
+                        self.loot_last_green_pos = green_pos
+                        self.loot_last_green_at = now
+                    return Action("release")
+                return self.transition("SEARCH", now, 0.3)
             # Opportunistic MMB lock if soft reticle appears after entering close range.
             mmb_act = self._try_mmb_lock(obs, target, now)
             if mmb_act is not None:
@@ -953,7 +1270,7 @@ class Controller:
                     return Action("release")
                 if now - self.last_target_seen < self.c.get("attack_grace_seconds", 2.0):
                     return Action("release")
-                return self.fail_target(now, "Target lost during attack")
+                return self.fail_attack_target(now, "Target lost during attack")
             self.last_seen_side = -1 if target.center[0] < width * 0.5 else 1
             if self.c.get("attack_requires_target_lock", False):
                 if not obs.target_lock:
@@ -1005,11 +1322,14 @@ class Controller:
                     return self._move_toward(target.center, now, allow_walk=True)
                 close_width = self.c.get("close_width_fraction", 0.20)
                 close_interval = self.c.get("attack_close_interval", 0.55)
+                close_steps_max = int(self.c.get("attack_close_steps_max", 6))
                 if (close_interval > 0 and self.attack_since_close >= close_interval
                         and not obs.enemy_hp
+                        and self.attack_close_steps < close_steps_max
                         and w_frac < close_width and y2_frac < foot_y2
                         and (camera_locked or abs(dx) <= width * 0.22)):
                     self.attack_since_close = 0.0
+                    self.attack_close_steps += 1
                     if steer is not None:
                         self.last_camera_turn_at = now
                     step_dur = min(0.3, float(self.c.get("attack_close_step", 0.24)))
@@ -1029,10 +1349,12 @@ class Controller:
             close_width = self.c.get("close_width_fraction", .165)
             close_interval = self.c.get("attack_close_interval", 0.80)
             if (close_interval > 0 and self.attack_since_close >= close_interval
+                    and self.attack_close_steps < int(self.c.get("attack_close_steps_max", 6))
                     and w_frac < close_width
                     and target.center[1] / height < attack_y
                     and abs(dx) <= width * 0.22):
                 self.attack_since_close = 0.0
+                self.attack_close_steps += 1
                 if steer is not None:
                     self.last_camera_turn_at = now
                 step_dur = min(0.3, float(self.c.get("attack_close_step", 0.30)))
@@ -1269,10 +1591,22 @@ class Controller:
         return self.stop(f"Unknown state: {self.state}")
 
     def menu_step(self, obs, now):
-        if now - self.entered > 5:
-            if self.state == "KNIFE_OPEN" and obs.world_visible and not obs.missing_knife:
-                return self.fail_target(now, f"Equipment menu confirmation failed: {self.state}")
-            return self.stop(f"Equipment menu confirmation failed: {self.state}")
+        # Бюджет времени на ОДНО состояние меню. Раньше было жёстко 5 с: на медленном ПК
+        # (кадр ~650 мс) инвентарь не успевал открыться/отрисоваться и бот убивал сессию
+        # с «Equipment menu confirmation failed: KNIFE_SLOT». Теперь настраивается:
+        #   menu_timeout                 — сколько ждать каждое состояние (по умолчанию 8 с);
+        #   knife_slot_settle_seconds    — пауза после клика по слоту ножа (по умолчанию 1.5 с).
+        timeout = float(self.c.get("menu_timeout", 8.0))
+        if self.state == "KNIFE_SLOT":
+            timeout += float(self.c.get("knife_slot_settle_seconds", 1.5))
+        if now - self.entered > timeout:
+            if obs.missing_knife:
+                # Ножа реально нет, а меню не поддалось — дальше фармить бессмысленно.
+                return self.stop(
+                    f"Не удалось достать нож за {timeout:.0f} с "
+                    f"(состояние {self.state}): проверь слот ножа и knife_slot в config.json")
+            # Меню просто не успело отрисоваться — не убиваем сессию, вернёмся к поиску.
+            return self.fail_target(now, f"Equipment menu timeout: {self.state}")
         if self.state == "KNIFE_OPEN":
             # I was already sent when MISSING was confirmed. Wait for the equipment
             # window, then click the knife slot (the knife list opens after the click).
@@ -1282,24 +1616,49 @@ class Controller:
                 self.transition("KNIFE_SLOT", now, .6)
                 return Action("click", self.c["knife_slot"])
             # Retry pressing I if the game missed the first tap (e.g. ping/animation/lag).
-            if (self.knife_open_retries < 2
-                    and now - self.entered >= 1.6 * (self.knife_open_retries + 1)):
+            # ВАЖНО: повторный I при уже открывающемся окне его ЗАКРЫВАЕТ, поэтому интервал
+            # ретрая намеренно больше, чем анимация инвентаря (было 1.6 с — на медленном ПК
+            # окно не успевало распознаться и второй I его закрывал).
+            retry_interval = float(self.c.get("knife_open_retry_seconds", 2.5))
+            max_retries = int(self.c.get("knife_open_max_retries", 2))
+            if (self.knife_open_retries < max_retries
+                    and now - self.entered >= retry_interval * (self.knife_open_retries + 1)):
                 self.knife_open_retries += 1
                 self.next_at = now + 0.8
                 return Action("tap", self.c["equipment_key"], 0.12)
         elif self.state == "KNIFE_SLOT":
             # The knife menu is open. If no spare knife is available, stop safely.
+            settle = float(self.c.get("knife_slot_settle_seconds", 1.5))
             if obs.knife_list:
                 if not obs.knife_available:
+                    # Right after the slot click the breadcrumb («Снаряжение > Охотничий
+                    # нож») is drawn before the icon grid finishes rendering. Раньше бот
+                    # проверял пустоту сразу и с 2-3 кадров писал «No spare hunting
+                    # knives detected» на полном списке из ~50 ножей. Ждём settle-окно,
+                    # и только потом считаем подтверждения.
+                    if now - self.entered < settle:
+                        return Action("release")
                     if self.confirmed(not obs.knife_available):
                         return self.stop("No spare hunting knives detected")
                     return Action("release")
-                # Wait ~1.5s for the menu to settle, then a single F equips the first knife.
-                if now - self.entered < 1.5:
-                    return Action("release")
+                # Wait for the menu to settle, then a single F equips the first knife.
                 self.confirmed(False)
+                if now - self.entered < settle:
+                    return Action("release")
                 self.transition("KNIFE_SELECT", now, .5)
                 return Action("tap", self.c["equip_key"])
+            # The list did not open: the click may have missed the slot (window moved,
+            # slot not drawn yet). Retry the click instead of burning the whole menu
+            # timeout and then stopping in SEARCH with a still-broken knife.
+            retry_interval = float(self.c.get("knife_slot_retry_seconds", 2.5))
+            max_retries = max(0, int(self.c.get("knife_slot_click_max_retries", 1)))
+            if (self.knife_slot_clicks < max_retries
+                    and self.knife_slot_click_at is not None
+                    and now - self.knife_slot_click_at >= retry_interval):
+                self.knife_slot_clicks += 1
+                self.knife_slot_click_at = now
+                self.next_at = now + 0.5
+                return Action("click", self.c["knife_slot"])
         elif self.state == "KNIFE_SELECT":
             if obs.knife_list and not obs.knife_available:
                 return self.stop("No spare hunting knives detected")

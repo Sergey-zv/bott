@@ -1,0 +1,42 @@
+--- orig/ArchBot/yolo_detector.py	2026-11-18 08:17:03.000000000 +0000
++++ w/ArchBot/yolo_detector.py	2026-11-18 11:04:15.200719920 +0000
+@@ -66,6 +66,10 @@
+             model_factory = YOLO
+         elif self.device == "auto":
+             self.device = "cpu"
++        # FP16 на видеокарте: вдвое меньше видеопамяти и примерно вдвое быстрее.
++        # На CPU half не поддерживается, поэтому там всегда False.
++        want_half = bool(settings.get("half", True))
++        self.half = want_half and str(self.device) != "cpu"
+         self.model = model_factory(str(self.weights), task="detect")
+         if getattr(self.model, "task", None) != "detect":
+             raise ValueError("The checkpoint must be an object detection model")
+@@ -87,7 +91,7 @@
+         results = self.model.predict(
+             source=np.ascontiguousarray(source), conf=self.confidence, iou=self.iou,
+             imgsz=self.imgsz, device=self.device, classes=self.class_ids,
+-            max_det=self.max_det, verbose=False, save=False,
++            max_det=self.max_det, half=self.half, verbose=False, save=False,
+         )
+         if len(results) != 1:
+             raise RuntimeError("Expected exactly one YOLO result for one frame")
+--- orig/ArchBot/exit_guard.py	2026-11-18 08:17:03.000000000 +0000
++++ w/ArchBot/exit_guard.py	2026-11-18 11:04:20.288719920 +0000
+@@ -65,6 +65,9 @@
+             model_factory = YOLO
+         elif self.device == "auto":
+             self.device = "cpu"
++        # FP16 на видеокарте: меньше видеопамяти и быстрее (на CPU не поддерживается).
++        want_half = bool(settings.get("half", True))
++        self.half = want_half and str(self.device) != "cpu"
+         self.model = model_factory(str(self.weights), task="detect")
+         if getattr(self.model, "task", None) != "detect":
+             raise ValueError("exit_guard checkpoint must be an object detection model")
+@@ -97,6 +100,7 @@
+             device=self.device,
+             classes=self.class_ids,
+             max_det=self.max_det,
++            half=self.half,
+             verbose=False,
+             save=False,
+         )

@@ -1,0 +1,719 @@
+# ===== bot.py =====
+--- a/bot.py
++++ b/bot.py
+@@ -3,14 +3,17 @@
+ import json
+ import logging
+ import os
++import sys
+ import threading
+ import time
++import warnings
+ 
+ import cv2
+ import mss
+ import numpy as np
+ from controller import Action, Controller
+ from evaluate import fingerprint
++import supervisor
+ from trial_mode import TrialBudget
+ from vision import ROOT, Vision, annotate, write_image
+ from windows_io import GameWindow, Interrupted, SafeInput, down, dpi_aware
+@@ -19,6 +22,12 @@
+     from mss.exception import ScreenShotError
+ except ImportError:
+     ScreenShotError = OSError
++
++# Тишина в консоли: ultralytics пишет «half is deprecated» через logging, а не через
++# warnings, поэтому фильтры живут в quiet_warnings.py и закрывают оба канала.
++import quiet_warnings
++
++quiet_warnings.apply()
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -75,6 +84,8 @@
+     parser.add_argument("--seconds", type=float, default=0, help="0 = until F10 or Ctrl+C")
+     parser.add_argument("--preview", action="store_true", help="Show an OpenCV preview window")
+     parser.add_argument("--save-frames", action="store_true", help="Save diagnostic frames every 2s instead of 8s")
++    parser.add_argument("--no-auto-restart", action="store_true",
++                        help="Не перезапускать бота после критической ошибки")
+     args = parser.parse_args()
+     dpi_aware()
+     config = json.loads((ROOT / "config.json").read_text("utf-8"))
+@@ -427,4 +438,14 @@
+ 
+ 
+ if __name__ == "__main__":
+-    raise SystemExit(main())
++    # Автоперезапуск отключается флагом --no-auto-restart или ключом config.json
++    # "auto_restart": false (например, при отладке под точкой останова).
++    _no_restart = "--no-auto-restart" in sys.argv
++    if not _no_restart:
++        try:
++            _cfg = json.loads((ROOT / "config.json").read_text("utf-8"))
++            _no_restart = not bool(_cfg.get("auto_restart", True))
++        except Exception:  # noqa: BLE001 — конфиг проверит main()
++            pass
++    raise SystemExit(main() if _no_restart
++                     else supervisor.run_supervised(main, logger=logger))
+# ===== controller.py =====
+--- a/controller.py
++++ b/controller.py
+@@ -36,6 +36,13 @@
+         self.harvest_attempts = 0
+         self.last_target_seen = 0
+         self.last_camera_turn_at = None
++        # Плавный подъём камеры после добычи: см. _request_camera_lift / _camera_lift_step
++        self.camera_lift = None
++        # Мягкие потери цели в бою: см. fail_attack_target
++        self.attack_lost_since = -1e9
++        self.attack_lost_retries = 0
++        # Рывки камерой, когда игровой экран не распознан (см. ветку unknown)
++        self.lost_nudges = 0
+         self.last_seen_side = 1
+         self.loot_last_seen = 0
+         self.loot_arrived_since = None
+@@ -183,6 +190,75 @@
+         self.last_scan = -100
+         return self.transition("SEARCH", now, 0.5)
+ 
++    def fail_attack_target(self, now, reason):
++        """Цель потеряна во время боя: сначала пробуем найти её снова.
++
++        Раньше первая же потеря цели в атаке увеличивала счётчик провалов, и после
++        max_failures бот вставал с «Target lost during attack». На практике это обычное
++        дело: черепаха ушла за куст, камера качнулась, промелькнул HUD. Теперь таких
++        «мягких» потерь разрешено attack_lost_max_retries за attack_lost_window_seconds,
++        и только потом это считается настоящим провалом.
++        """
++        window = float(self.c.get("attack_lost_window_seconds", 45.0))
++        limit = int(self.c.get("attack_lost_max_retries", 2))
++        if now - self.attack_lost_since > window:
++            self.attack_lost_since = now
++            self.attack_lost_retries = 0
++        if self.attack_lost_retries < limit:
++            self.attack_lost_retries += 1
++            self.attack_held = 0.0
++            self.last_scan = -100
++            self.transition("SEARCH", now, 0.3)
++            return Action("release")
++        return self.fail_target(now, reason)
++
++    def _request_camera_lift(self, now):
++        """Запомнить, что после добычи нужно плавно приподнять камеру.
++
++        Камера после разделки смотрит вниз на тушу, поэтому следующую черепаху бот
++        ищет «под ногами» и теряет время. Подъём делается несколькими короткими
++        движениями мыши, чтобы картинка не дёргалась.
++        """
++        if not self.c.get("camera_lift_after_harvest", True):
++            return
++        steps = max(1, int(self.c.get("camera_lift_steps", 4)))
++        total = float(self.c.get("camera_lift_pixels", 60))
++        self.camera_lift = {
++            "left": steps,
++            "step": max(1, int(round(total / steps))),
++            "at": now + float(self.c.get("camera_lift_delay_seconds", 1.2)),
++        }
++
++    def _camera_lift_step(self, obs, now):
++        """Выдать очередной шаг подъёма камеры или None, если поднимать нечего.
++
++        Важно: после добычи бот обычно уходит в LOOT (собирает лут) и только потом в
++        SEARCH. Раньше задача отменялась сразу на входе в LOOT, поэтому камера не
++        поднималась вовсе — теперь в LOOT просто ждём и поднимаем в SEARCH.
++        """
++        lift = self.camera_lift
++        if lift is None:
++            return None
++        if obs.enemy_hp or obs.busy or obs.harvest or self.state == "STOPPED":
++            # Реальная помеха: бой или новая разделка — подъём отменяем, чтобы не сбить прицел.
++            self.camera_lift = None
++            return None
++        max_wait = float(self.c.get("camera_lift_max_wait_seconds", 12.0))
++        if now - lift["at"] > max_wait:
++            self.camera_lift = None        # слишком долго не доходили до SEARCH
++            return None
++        if self.state != "SEARCH":
++            return None                    # ждём, пока соберётся лут
++        if now < lift["at"]:
++            return None
++        lift["left"] -= 1
++        lift["at"] = now + float(self.c.get("camera_lift_step_seconds", 0.09))
++        if lift["left"] <= 0:
++            self.camera_lift = None
++        self.last_camera_turn_at = now
++        sign = -1 if self.c.get("camera_lift_up", True) else 1
++        return Action("move", (0, sign * int(lift["step"])))
++
+     def confirmed(self, flag):
+         self.stable = self.stable + 1 if flag else 0
+         return self.stable >= self.c["stable_frames"]
+@@ -441,6 +517,7 @@
+         # нельзя — если компас не вернулся за unknown_hard_timeout, останавливаемся.
+         if world_ready:
+             self.blind_since = None
++            self.lost_nudges = 0
+         elif screen_alive and not menu_state:
+             self.blind_since = now if self.blind_since is None else self.blind_since
+             hard = float(self.c.get("unknown_hard_timeout", 45.0))
+@@ -472,9 +549,16 @@
+             timeout = max(float(self.c["unknown_timeout"]), 8.5) if hp_visible else float(self.c["unknown_timeout"])
+             if now - self.unknown_since > timeout:
+                 return self.stop("Game screen is not positively recognized")
+-            if hp_visible and (now - self.unknown_since) >= 1.5 and (now - self.last_scan) >= 1.2:
++            if (now - self.unknown_since) >= 1.5 and (now - self.last_scan) >= 1.2:
+                 self.last_scan = now
+                 self.last_camera_turn_at = now
++                self.lost_nudges += 1
++                if self.lost_nudges % 2 == 1:
++                    # Чаще всего компас «пропадает» не из-за глюка, а потому что камера
++                    # смотрит в землю (например, осталась вниз после разделки). Тогда
++                    # крутить по горизонтали бесполезно — поднимаем взгляд.
++                    lift = int(self.c.get("lost_camera_lift_pixels", 180))
++                    return Action("move", (0, -lift))
+                 direction = int(self.c.get("scan_direction", 1))
+                 direction = direction if direction in (-1, 1) else self.last_seen_side
+                 return Action("move", (240 * direction, 0))
+@@ -519,6 +603,11 @@
+ 
+         if now < self.next_at and not took_damage:
+             return Action("release")
++
++        # Плавный подъём камеры после добычи (несколько коротких движений мыши вверх).
++        lift_action = self._camera_lift_step(obs, now)
++        if lift_action is not None:
++            return lift_action
+ 
+         if menu_state:
+             return self.menu_step(obs, now)
+@@ -603,6 +692,7 @@
+                     return self.fail_target(now, "Harvest did not complete")
+                 if self.confirmed(not obs.harvest):
+                     self.harvests += 1
++                    self._request_camera_lift(now)
+                     self.failures = 0
+                     self._record_recent_kill(obs.turtle or self.last_attack_target, now, ttl=6.0)
+                     delay = 0.35 if (obs.green and obs.green_center is not None) else 0.85
+@@ -1134,7 +1224,7 @@
+                     return Action("release")
+                 if now - self.last_target_seen < self.c.get("attack_grace_seconds", 2.0):
+                     return Action("release")
+-                return self.fail_target(now, "Target lost during attack")
++                return self.fail_attack_target(now, "Target lost during attack")
+             self.last_seen_side = -1 if target.center[0] < width * 0.5 else 1
+             if self.c.get("attack_requires_target_lock", False):
+                 if not obs.target_lock:
+# ===== yolo_detector.py =====
+--- a/yolo_detector.py
++++ b/yolo_detector.py
+@@ -1,4 +1,12 @@
+ """Local YOLO turtle detection. No template fallback and no COCO class substitution."""
++import warnings
++
++# Тишина в консоли: ultralytics пишет «half is deprecated» через logging, а не через
++# warnings, поэтому фильтры живут в quiet_warnings.py и закрывают оба канала.
++import quiet_warnings
++
++quiet_warnings.apply()
++
+ import math
+ import os
+ from pathlib import Path
+# ===== exit_guard.py =====
+--- a/exit_guard.py
++++ b/exit_guard.py
+@@ -3,6 +3,14 @@
+ Runs a separate YOLO11n checkpoint (models/exit_guard.pt) so models/turtles.pt
+ is never modified or degraded.
+ """
++import warnings
++
++# Тишина в консоли: ultralytics пишет «half is deprecated» через logging, а не через
++# warnings, поэтому фильтры живут в quiet_warnings.py и закрывают оба канала.
++import quiet_warnings
++
++quiet_warnings.apply()
++
+ import logging
+ import math
+ import os
+# ===== evaluate.py =====
+--- a/evaluate.py
++++ b/evaluate.py
+@@ -4,6 +4,10 @@
+ import json
+ import time
+ from pathlib import Path
++
++import quiet_warnings
++
++quiet_warnings.apply()
+ 
+ import numpy as np
+ from dataset import load_annotations, resolve_source_image
+# ===== pc_check.py =====
+--- a/pc_check.py
++++ b/pc_check.py
+@@ -16,6 +16,10 @@
+ import sys
+ import time
+ from pathlib import Path
++
++import quiet_warnings
++
++quiet_warnings.apply()
+ 
+ ROOT = Path(__file__).resolve().parent
+ LINE = "=" * 60
+# ===== config.example.json =====
+--- a/config.example.json
++++ b/config.example.json
+@@ -153,5 +153,8 @@
+   "attack_reach_step": 0.18,
+   "mmb_recenter_tolerance": 0.1,
+   "mmb_recenter_tolerance_y": 0.16,
+-  "mmb_recenter_after_attempts": 7
++  "mmb_recenter_after_attempts": 7,
++  "camera_lift_pixels": 150,
++  "camera_lift_steps": 5,
++  "lost_camera_lift_pixels": 220
+ }
+# ===== supervisor.py =====
+--- a/supervisor.py
++++ b/supervisor.py
+@@ -0,0 +1,51 @@
++"""Автоперезапуск бота после критических ошибок.
++
++Задача: падение распознавания, драйвера окна или OpenCV не должно требовать ручного
++вмешательства и не должно обнулять сессию. Ловим всё, кроме Ctrl+C и явного выхода
++(SystemExit), и перезапускаем main() с растущей паузой.
++
++Модуль намеренно без зависимостей (никаких cv2/ctypes), чтобы его можно было
++тестировать на любой машине.
++"""
++from __future__ import annotations
++
++import time
++
++RESTART_MAX = 3          # сколько раз перезапускать после критической ошибки
++RESTART_DELAY = 5.0      # пауза перед первым перезапуском, секунд
++_RESTART_DELAY_MAX = 60.0
++
++
++def run_supervised(main, logger=None, max_restarts=RESTART_MAX,
++                   delay=RESTART_DELAY, sleep=time.sleep, out=print):
++    """Запустить main() и перезапускать его при критических ошибках.
++
++    Возвращает код выхода: 0 — обычное завершение, 130 — Ctrl+C,
++    1 — перезапуски закончились.
++    """
++    attempt = 0
++    while True:
++        try:
++            return main()
++        except KeyboardInterrupt:
++            if logger:
++                logger.info("Остановлено пользователем (Ctrl+C)")
++            return 130
++        except SystemExit:
++            raise
++        except BaseException as exc:  # noqa: BLE001 — критическая ошибка ловится здесь
++            attempt += 1
++            if logger:
++                logger.exception("Критическая ошибка: %s", exc)
++            if attempt > max_restarts:
++                if logger:
++                    logger.error("Перезапусков было %s — останавливаюсь. Причина: %s",
++                                 max_restarts, exc)
++                return 1
++            pause = min(delay * attempt, _RESTART_DELAY_MAX)
++            out(f"\n[!] Критическая ошибка: {exc}")
++            out(f"[!] Перезапуск {attempt}/{max_restarts} через {pause:.0f} с...")
++            try:
++                sleep(pause)
++            except KeyboardInterrupt:
++                return 130
+# ===== quiet_warnings.py =====
+--- a/quiet_warnings.py
++++ b/quiet_warnings.py
+@@ -0,0 +1,55 @@
++"""Глушит служебные сообщения библиотек, которые не влияют на работу бота.
++
++Почему модуль нужен отдельно: ultralytics пишет про `half` не через `warnings.warn`,
++а через **логирование** (`LOGGER.warning(...)`). Поэтому `warnings.filterwarnings`
++на него не действует — в консоли оставалось:
++
++    WARNING 'half' is deprecated and will be removed in the future. Use 'quantize' instead.
++
++Здесь закрыты оба канала: и `warnings`, и `logging`.
++"""
++from __future__ import annotations
++
++import logging
++import re
++import warnings
++
++_HALF_PATTERNS = (
++    r".*'half' is deprecated.*",
++    r".*half is deprecated.*",
++    r".*Half precision.*",
++    r".*Use 'quantize' instead.*",
++)
++_LOG_RE = re.compile(r"half.*deprecated|deprecated.*half|use 'quantize'", re.IGNORECASE)
++
++
++class DropHalfDeprecated(logging.Filter):
++    """Выбрасывает записи лога про устаревший `half`, остальное пропускает."""
++
++    def filter(self, record: logging.LogRecord) -> bool:
++        try:
++            message = record.getMessage()
++        except Exception:  # noqa: BLE001 — криво отформатированное сообщение не наше дело
++            return True
++        return not _LOG_RE.search(message)
++
++
++_applied = False
++
++
++def apply() -> None:
++    """Поставить фильтры (можно вызывать сколько угодно раз — повтор безопасен)."""
++    global _applied
++
++    for pattern in _HALF_PATTERNS:
++        warnings.filterwarnings("ignore", message=pattern)
++    warnings.filterwarnings("ignore", category=FutureWarning, module="ultralytics.*")
++    warnings.filterwarnings("ignore", category=UserWarning, module="torch.*")
++
++    if _applied:
++        return
++    _applied = True
++    drop = DropHalfDeprecated()
++    for name in ("", "ultralytics", "ultralytics.utils", "torch", "PIL"):
++        logger = logging.getLogger(name)
++        logger.addFilter(drop)
+# ===== test_fixes_2026_11_19.py =====
+--- a/test_fixes_2026_11_19.py
++++ b/test_fixes_2026_11_19.py
+@@ -0,0 +1,319 @@
++"""Проверки правок 19.11.2026: подъём камеры, тишина в консоли, потеря цели, автоперезапуск."""
++import importlib
++import json
++import time
++import unittest
++import warnings
++from pathlib import Path
++from unittest.mock import patch
++
++from controller import Action, Controller
++
++
++def config(**overrides):
++    base = json.loads(Path("config.example.json").read_text(encoding="utf-8"))
++    base.update(overrides)
++    return base
++
++
++class Obs:
++    """Минимальный «снимок мира» для контроллера."""
++
++    def __init__(self, **kw):
++        self.world_visible = True
++        self.health_state = "healthy"
++        self.equipment = False
++        self.knife_list = False
++        self.harvest = False
++        self.busy = False
++        self.enemy_hp = False
++        self.green = False
++        self.green_center = None
++        self.turtle = None
++        self.turtles = ()
++        self.health_fraction = 1.0
++        self.target_lock = False
++        self.locked_marker = None
++        self.camera_locked = False
++        self.target_id = None
++        self.missing_knife = False
++        self.__dict__.update(kw)
++
++    def __getattr__(self, name):
++        """Неизвестные поля считаем «нулевыми»: контроллер читает их десятками."""
++        if name.startswith("_"):
++            raise AttributeError(name)
++        return 0
++
++
++class CameraLiftTests(unittest.TestCase):
++    def setUp(self):
++        self.c = Controller(config())
++
++    def test_lift_is_scheduled_with_delay(self):
++        self.c._request_camera_lift(now=100.0)
++        self.assertIsNotNone(self.c.camera_lift)
++        self.assertEqual(self.c.camera_lift["left"], self.c.c["camera_lift_steps"])
++        self.assertGreater(self.c.camera_lift["at"], 100.0)
++
++    def test_lift_does_not_fire_before_delay(self):
++        self.c._request_camera_lift(now=100.0)
++        self.assertIsNone(self.c._camera_lift_step(Obs(), now=100.0))
++
++    def test_lift_moves_mouse_up_in_small_steps(self):
++        self.c._request_camera_lift(now=100.0)
++        due = self.c.camera_lift["at"]
++        action = self.c._camera_lift_step(Obs(), now=due)
++        self.assertIsInstance(action, Action)
++        self.assertEqual(action.kind, "move")
++        dx, dy = action.value
++        self.assertEqual(dx, 0, "камера поднимается строго по Y")
++        self.assertLess(dy, 0, "вверх — это отрицательное смещение мыши")
++        self.assertLessEqual(abs(dy), 60, "шаг не должен быть большим рывком")
++        self.assertGreaterEqual(abs(dy) * self.c.c["camera_lift_steps"],
++                                self.c.c["camera_lift_pixels"] - 1,
++                                "суммарный подъём должен покрывать camera_lift_pixels")
++
++    def test_lift_uses_all_steps_and_stops(self):
++        self.c._request_camera_lift(now=100.0)
++        steps = 0
++        now = 100.0
++        while self.c.camera_lift is not None and steps < 20:
++            now += 1.0
++            if self.c._camera_lift_step(Obs(), now):
++                steps += 1
++        self.assertEqual(steps, self.c.c["camera_lift_steps"])
++        self.assertIsNone(self.c.camera_lift)
++
++    def test_lift_survives_loot_and_fires_in_search(self):
++        """После добычи бот уходит в LOOT — задача подъёма не должна там пропадать."""
++        self.c._request_camera_lift(now=100.0)
++        self.c.state = "LOOT"
++        for step in range(5):                      # собираем лут
++            self.assertIsNone(self.c._camera_lift_step(Obs(), now=105.0 + step))
++        self.assertIsNotNone(self.c.camera_lift, "подъём отменился во время LOOT")
++        self.c.state = "SEARCH"
++        action = self.c._camera_lift_step(Obs(), now=110.0)
++        self.assertIsNotNone(action, "в SEARCH подъём так и не сработал")
++        self.assertLess(action.value[1], 0)
++
++    def test_lift_expires_if_search_never_comes(self):
++        c = Controller(config(camera_lift_max_wait_seconds=5.0))
++        c._request_camera_lift(now=100.0)
++        c.state = "LOOT"
++        c._camera_lift_step(Obs(), now=100.0 + 5.0 + 30.0)
++        self.assertIsNone(c.camera_lift, "задача должна истечь по таймауту")
++
++    def test_lift_cancelled_when_combat_starts(self):
++        self.c._request_camera_lift(now=100.0)
++        self.c._camera_lift_step(Obs(enemy_hp=True), now=200.0)
++        self.assertIsNone(self.c.camera_lift, "в бою подъём камеры отменяется")
++
++    def test_lift_can_be_disabled_by_config(self):
++        c = Controller(config(camera_lift_after_harvest=False))
++        c._request_camera_lift(now=100.0)
++        self.assertIsNone(c.camera_lift)
++
++    def test_lift_direction_can_be_inverted(self):
++        c = Controller(config(camera_lift_up=False))
++        c._request_camera_lift(now=100.0)
++        action = c._camera_lift_step(Obs(), now=c.camera_lift["at"])
++        self.assertGreater(action.value[1], 0)
++
++
++class LostScreenNudgeTests(unittest.TestCase):
++    """Когда экран не распознан, камера часто смотрит в землю — бот должен поднять взгляд."""
++
++    def make(self):
++        c = Controller(config())
++        c.state = "SEARCH"
++        return c
++
++    def test_first_nudge_lifts_camera_up(self):
++        c = self.make()
++        c.unknown_since = 0.0
++        c.last_scan = -100
++        obs = Obs(world_visible=False, health_state="unknown", turtle=None)
++        action = c.step(obs, now=2.0)
++        self.assertEqual(action.kind, "move")
++        self.assertLess(action.value[1], 0, "первый рывок — вверх")
++        self.assertEqual(action.value[0], 0)
++
++    def test_second_nudge_scans_horizontally(self):
++        c = self.make()
++        c.unknown_since = 0.0
++        obs = Obs(world_visible=False, health_state="unknown")
++        first = c.step(obs, now=2.0)
++        self.assertLess(first.value[1], 0)
++        second = c.step(obs, now=3.5)
++        self.assertEqual(second.value[1], 0, "второй рывок — по горизонтали")
++        self.assertNotEqual(second.value[0], 0)
++
++    def test_nudge_counter_resets_when_world_returns(self):
++        c = self.make()
++        obs = Obs(world_visible=False, health_state="unknown")
++        c.unknown_since = 0.0
++        c.step(obs, now=2.0)
++        self.assertEqual(c.lost_nudges, 1)
++        c.step(Obs(world_visible=True), now=3.0)
++        self.assertEqual(c.lost_nudges, 0)
++
++
++class AttackLostTests(unittest.TestCase):
++    def make(self, **overrides):
++        return Controller(config(**overrides))
++
++    def test_first_loss_does_not_count_as_failure(self):
++        c = self.make()
++        c.state = "ATTACK"
++        action = c.fail_attack_target(now=100.0, reason="Target lost during attack")
++        self.assertEqual(action.kind, "release")
++        self.assertEqual(c.failures, 0)
++        self.assertEqual(c.state, "SEARCH")
++
++    def test_retries_are_limited(self):
++        c = self.make()
++        c.state = "ATTACK"
++        for i in range(2):
++            c.state = "ATTACK"
++            c.fail_attack_target(now=100.0 + i, reason="Target lost")
++        self.assertEqual(c.failures, 0, "две мягкие потери не считаются провалом")
++        c.state = "ATTACK"
++        c.fail_attack_target(now=100.0, reason="Target lost")
++        self.assertEqual(c.failures, 1, "третья потеря — уже провал")
++
++    def test_window_resets_retry_budget(self):
++        c = self.make(attack_lost_window_seconds=10.0, attack_lost_max_retries=1)
++        c.state = "ATTACK"
++        c.fail_attack_target(now=100.0, reason="lost")
++        c.state = "ATTACK"
++        c.fail_attack_target(now=500.0, reason="lost")   # новое окно
++        self.assertEqual(c.failures, 0)
++
++    def test_configurable(self):
++        c = self.make(attack_lost_max_retries=0)
++        c.state = "ATTACK"
++        c.fail_attack_target(now=100.0, reason="lost")
++        self.assertEqual(c.failures, 1, "0 повторов = старое поведение")
++
++    def test_attack_uses_soft_loss(self):
++        source = Path("controller.py").read_text(encoding="utf-8")
++        self.assertIn('fail_attack_target(now, "Target lost during attack")', source)
++
++
++class WarningFilterTests(unittest.TestCase):
++    def test_half_deprecation_is_ignored(self):
++        for module in ("yolo_detector", "exit_guard"):
++            with warnings.catch_warnings(record=True) as caught:
++                warnings.simplefilter("always")   # сбрасываем прошлые фильтры
++                importlib.reload(importlib.import_module(module))
++                warnings.warn("Warning: 'half' is deprecated and will be removed in the "
++                              "future. Use 'quantize' instead.", UserWarning)
++                messages = [str(item.message) for item in caught]
++            self.assertFalse([m for m in messages if "half" in m],
++                             f"{module}: предупреждение про half всё ещё видно")
++
++    def test_logging_record_with_half_is_dropped(self):
++        """ultralytics пишет про half через logging — фильтр обязан убрать и это."""
++        import logging
++        import quiet_warnings
++        quiet_warnings.apply()
++        logger = logging.getLogger("ultralytics")
++        records = []
++
++        class Grab(logging.Handler):
++            def emit(self, record):
++                records.append(record.getMessage())
++
++        handler = Grab()
++        logger.addHandler(handler)
++        try:
++            logger.warning("'half' is deprecated and will be removed in the future. "
++                           "Use 'quantize' instead.")
++            logger.warning("Compiling model to FP16")
++        finally:
++            logger.removeHandler(handler)
++        self.assertFalse([r for r in records if "half" in r],
++                         "запись про half прошла через фильтр")
++        self.assertTrue([r for r in records if "Compiling" in r],
++                        "фильтр не должен глушить полезные сообщения")
++
++    def test_bot_filters_are_installed(self):
++        source = Path("bot.py").read_text(encoding="utf-8")
++        self.assertIn("quiet_warnings.apply()", source)
++
++
++class AutoRestartTests(unittest.TestCase):
++    """Автоперезапуск вынесен в supervisor.py — его можно тестировать без Windows."""
++
++    def test_restart_after_crash(self):
++        import supervisor
++        calls = {"n": 0}
++
++        def flaky():
++            calls["n"] += 1
++            if calls["n"] < 3:
++                raise RuntimeError("сбой распознавания")
++            return 0
++
++        code = supervisor.run_supervised(flaky, sleep=lambda s: None, out=lambda *_: None)
++        self.assertEqual(code, 0)
++        self.assertEqual(calls["n"], 3, "бот должен был перезапуститься дважды")
++
++    def test_stops_after_max_restarts(self):
++        import supervisor
++
++        def always_fail():
++            raise RuntimeError("всегда падает")
++
++        code = supervisor.run_supervised(always_fail, max_restarts=2,
++                                         sleep=lambda s: None, out=lambda *_: None)
++        self.assertEqual(code, 1, "после исчерпания попыток код выхода 1")
++
++    def test_pause_grows_and_is_capped(self):
++        import supervisor
++        pauses = []
++
++        def fail_once():
++            raise RuntimeError("раз")
++
++        supervisor.run_supervised(fail_once, max_restarts=3, delay=5.0,
++                                  sleep=pauses.append, out=lambda *_: None)
++        self.assertEqual(pauses, [5.0, 10.0, 15.0])
++
++    def test_zero_restarts_returns_error_code(self):
++        """max_restarts=0 — «не перезапускать», сразу код 1 (см. флаг --no-auto-restart)."""
++        import supervisor
++
++        def always_fail():
++            raise RuntimeError("падает")
++
++        code = supervisor.run_supervised(always_fail, max_restarts=0,
++                                         sleep=lambda s: None, out=lambda *_: None)
++        self.assertEqual(code, 1)
++
++    def test_ctrl_c_exits_quietly(self):
++        import supervisor
++
++        def interrupted():
++            raise KeyboardInterrupt
++
++        self.assertEqual(supervisor.run_supervised(interrupted), 130)
++
++    def test_system_exit_is_not_retried(self):
++        import supervisor
++
++        def quitting():
++            raise SystemExit(7)
++
++        with self.assertRaises(SystemExit):
++            supervisor.run_supervised(quitting, sleep=lambda s: None)
++
++    def test_bot_uses_supervisor(self):
++        source = Path("bot.py").read_text(encoding="utf-8")
++        self.assertIn("supervisor.run_supervised(main", source)
++        self.assertIn("--no-auto-restart", source)
++
++
++if __name__ == "__main__":
++    unittest.main()

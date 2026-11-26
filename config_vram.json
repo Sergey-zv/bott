@@ -1,0 +1,12 @@
+{
+  "yolo": {
+    "weights": "models/turtles.pt",
+    "confidence": 0.35,
+    "iou": 0.5,
+    "imgsz": 640,
+    "device": "auto",
+    "max_det": 16,
+    "normalize_lighting": true,
+    "half": true
+  }
+}

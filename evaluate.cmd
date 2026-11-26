@@ -1,4 +1,10 @@
 @echo off
+setlocal
+set PYTHONUTF8=1
 cd /d "%~dp0"
-".venv\Scripts\python.exe" evaluate.py
+set "PY=.venv\Scripts\python.exe"
+if exist "%PY%" goto run
+set "PY=python"
+:run
+%PY% evaluate.py
 pause

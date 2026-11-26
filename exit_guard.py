@@ -3,6 +3,14 @@
 Runs a separate YOLO11n checkpoint (models/exit_guard.pt) so models/turtles.pt
 is never modified or degraded.
 """
+import warnings
+
+# Тишина в консоли: ultralytics пишет «half is deprecated» через logging, а не через
+# warnings, поэтому фильтры живут в quiet_warnings.py и закрывают оба канала.
+import quiet_warnings
+
+quiet_warnings.apply()
+
 import logging
 import math
 import os
@@ -65,6 +73,9 @@ class ExitGuardDetector:
             model_factory = YOLO
         elif self.device == "auto":
             self.device = "cpu"
+        # FP16 на видеокарте: меньше видеопамяти и быстрее (на CPU не поддерживается).
+        want_half = bool(settings.get("half", True))
+        self.half = want_half and str(self.device) != "cpu"
         self.model = model_factory(str(self.weights), task="detect")
         if getattr(self.model, "task", None) != "detect":
             raise ValueError("exit_guard checkpoint must be an object detection model")
@@ -97,6 +108,7 @@ class ExitGuardDetector:
             device=self.device,
             classes=self.class_ids,
             max_det=self.max_det,
+            half=self.half,
             verbose=False,
             save=False,
         )

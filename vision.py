@@ -40,6 +40,35 @@ def edges(image):
     return cv2.Canny(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY), 65, 150)
 
 
+def best_template_score(search, template, scales=(1.0,)):
+    """Best TM_CCOEFF_NORMED score of one template over several scales.
+
+    Small UI icons are fragile: the same knife icon rendered by the same game can be
+    one pixel bigger/smaller (UI scale, brightness, driver filtering), and the Canny
+    edge map of a 32x40 crop then drops from 1.0 to ~0.66. Matching a few nearby
+    scales (and a wider search region) keeps such icons detectable instead of
+    reporting "no spare knives" on a full list.
+    """
+    best = 0.0
+    for scale in scales:
+        try:
+            factor = float(scale)
+        except (TypeError, ValueError):
+            continue
+        if factor <= 0:
+            continue
+        sample = template
+        if abs(factor - 1.0) > 1e-3:
+            sample = cv2.resize(template, None, fx=factor, fy=factor,
+                                interpolation=cv2.INTER_AREA)
+        if sample.shape[0] > search.shape[0] or sample.shape[1] > search.shape[1]:
+            continue
+        result = cv2.matchTemplate(search, sample, cv2.TM_CCOEFF_NORMED)
+        _, score, _, _ = cv2.minMaxLoc(result)
+        best = max(best, float(score))
+    return best
+
+
 WORLD_TEXT_KINDS = ("harvest", "busy", "missing_knife")
 
 _D_YY, _D_XX = np.mgrid[-5:6, -5:6]
@@ -286,6 +315,8 @@ class Vision:
         self.screen = ScreenRecognizer(references, config.get("low_health_fraction", .2))
         self._last_green_center = None
         self._last_green_at = -100.0
+        self._exit_boxes = None
+        self._exit_boxes_at = -1e9
         self._knife_toast_hp = None
         toast_path = self.assets / "missing_knife_toast.png"
         if toast_path.is_file():
@@ -318,6 +349,8 @@ class Vision:
         self.lock_confirmation.reset()
         self._last_green_center = None
         self._last_green_at = -100.0
+        self._exit_boxes = None
+        self._exit_boxes_at = -1e9
 
     def notify_camera_move(self, dx, dy=0):
         self.selector.notify_camera_move(dx, dy)
@@ -363,8 +396,8 @@ class Vision:
             th, tw = template.shape[:2]
             if search.shape[0] < th or search.shape[1] < tw:
                 continue
-            result = cv2.matchTemplate(search, template, cv2.TM_CCOEFF_NORMED)
-            _, score, _, location = cv2.minMaxLoc(result)
+            scales = tuple(item.get("scales") or (1.0,))
+            score = best_template_score(search, template, scales)
             obs.scores[kind] = max(obs.scores.get(kind, 0), float(score))
             if kind == "harvest":
                 threshold = harvest_threshold
@@ -374,6 +407,8 @@ class Vision:
                 threshold = prompt_threshold
             else:
                 threshold = self.config["ui_threshold"]
+            # Per-kind override: config.json <kind>_threshold wins, then the manifest value.
+            threshold = float(self.config.get(f"{kind}_threshold", item.get("threshold", threshold)))
             if score < threshold:
                 continue
             setattr(obs, kind, True)
@@ -413,7 +448,14 @@ class Vision:
             obs.turtles = merge_recovered(obs.turtles, recovered)
         if obs.world_visible and self.exit_guard is not None and getattr(self.exit_guard, "available", False):
             from exit_guard import evaluate_exit_guard
-            obs.exit_boxes = self.exit_guard.detect(image)
+            # The exit boundary does not move between frames, but a second YOLO pass per frame
+            # doubled inference latency (stale frames -> missed approaches). Run the exit model
+            # only every refresh_seconds and re-evaluate the cheap geometry on every frame.
+            refresh = float((self.config.get("exit_guard") or {}).get("refresh_seconds", 1.0))
+            if self._exit_boxes is None or (now - self._exit_boxes_at) >= refresh:
+                self._exit_boxes = self.exit_guard.detect(image)
+                self._exit_boxes_at = now
+            obs.exit_boxes = self._exit_boxes
             obs.scores["exit_guard"] = max((box.score for box in obs.exit_boxes), default=0.0)
             obs.exit_close, oob_indices = evaluate_exit_guard(obs.exit_boxes, obs.turtles, self.width, self.height)
             for idx in oob_indices:

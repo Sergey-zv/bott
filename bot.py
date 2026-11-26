@@ -3,14 +3,17 @@ import argparse
 import json
 import logging
 import os
+import sys
 import threading
 import time
+import warnings
 
 import cv2
 import mss
 import numpy as np
 from controller import Action, Controller
 from evaluate import fingerprint
+import supervisor
 from trial_mode import TrialBudget
 from vision import ROOT, Vision, annotate, write_image
 from windows_io import GameWindow, Interrupted, SafeInput, down, dpi_aware
@@ -19,6 +22,12 @@ try:
     from mss.exception import ScreenShotError
 except ImportError:
     ScreenShotError = OSError
+
+# Тишина в консоли: ultralytics пишет «half is deprecated» через logging, а не через
+# warnings, поэтому фильтры живут в quiet_warnings.py и закрывают оба канала.
+import quiet_warnings
+
+quiet_warnings.apply()
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +84,8 @@ def main():
     parser.add_argument("--seconds", type=float, default=0, help="0 = until F10 or Ctrl+C")
     parser.add_argument("--preview", action="store_true", help="Show an OpenCV preview window")
     parser.add_argument("--save-frames", action="store_true", help="Save diagnostic frames every 2s instead of 8s")
+    parser.add_argument("--no-auto-restart", action="store_true",
+                        help="Не перезапускать бота после критической ошибки")
     args = parser.parse_args()
     dpi_aware()
     config = json.loads((ROOT / "config.json").read_text("utf-8"))
@@ -370,13 +381,14 @@ def main():
                     tw_str = (f"{obs.turtle.box[2] / config['analysis_width']:.3f}"
                               if obs.turtle is not None else "-")
                     logger.info("state=%s target=%.3f dx=%s w=%s lock=%s soft=%s enemy_hp=%s green=%s harvest=%s(%.2f) busy=%s(%.2f) "
-                                "knife_missing=%s world=%s HP=%s id=%s pending=%s "
+                                "knife_missing=%s world=%s HP=%s compass=%.2f id=%s pending=%s "
                                 "action=%s(%s) steer=%s held=%s atk=%.2f completed=%d %.0fms",
                                 controller.state, obs.scores.get("turtle", 0),
                                 dx_str, tw_str, obs.camera_locked, obs.soft_marker is not None,
                                 obs.enemy_hp, obs.green, obs.harvest,
                                 obs.scores.get("harvest", 0.0), obs.busy, obs.scores.get("busy", 0.0),
                                 obs.missing_knife, obs.world_visible, obs.health_state,
+                                obs.scores.get("compass", 0.0),
                                 obs.target_id, obs.target_pending,
                                 action.kind, action.value, action.steer, action.keep_held,
                                 controller.attack_held, controller.harvests, processing_ms)
@@ -426,4 +438,14 @@ def main():
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    # Автоперезапуск отключается флагом --no-auto-restart или ключом config.json
+    # "auto_restart": false (например, при отладке под точкой останова).
+    _no_restart = "--no-auto-restart" in sys.argv
+    if not _no_restart:
+        try:
+            _cfg = json.loads((ROOT / "config.json").read_text("utf-8"))
+            _no_restart = not bool(_cfg.get("auto_restart", True))
+        except Exception:  # noqa: BLE001 — конфиг проверит main()
+            pass
+    raise SystemExit(main() if _no_restart
+                     else supervisor.run_supervised(main, logger=logger))

@@ -5,6 +5,10 @@ import json
 import time
 from pathlib import Path
 
+import quiet_warnings
+
+quiet_warnings.apply()
+
 import numpy as np
 from dataset import load_annotations, resolve_source_image
 from detection_metrics import match_detections, summarize
@@ -24,6 +28,20 @@ UI_CASES = {
     "14-12-22": ("equipment", "knife_list", "knife_available"),
     "14-12-35": ("equipment", "knife_equipped"),
 }
+
+
+def _fingerprint_key(path):
+    """Ключ файла в отпечатке — ОТНОСИТЕЛЬНЫЙ путь, чтобы отпечаток не зависел от папки.
+
+    Раньше в хеш попадал абсолютный путь, поэтому сборка, откалиброванная у продавца
+    в папке C:/ArchBot, не проходила проверку у покупателя в папке C:/Users/Vasya/ArchBot.
+    Теперь одинаковый набор файлов даёт одинаковый отпечаток в любой папке.
+    """
+    path = Path(path)
+    try:
+        return str(path.resolve().relative_to(ROOT.resolve())).replace("\\", "/")
+    except Exception:
+        return "ext/" + path.name
 
 
 def fingerprint():
@@ -53,9 +71,15 @@ def fingerprint():
     source = (ROOT / config["source_dir"]).resolve()
     files += [resolve_source_image(row, source) for row in load_annotations()["images"]]
     for file in files:
-        digest.update(str(file).encode("utf-8"))
-        if file.is_file():
-            with file.open("rb") as stream:
+        digest.update(_fingerprint_key(file).encode("utf-8"))
+        probe = file
+        if not probe.is_file() and probe.suffix == ".py":
+            # сборка может поставляться скомпилированной (.pyc без .py)
+            compiled = probe.with_suffix(".pyc")
+            if compiled.is_file():
+                probe = compiled
+        if probe.is_file():
+            with probe.open("rb") as stream:
                 for chunk in iter(lambda: stream.read(1024 * 1024), b""):
                     digest.update(chunk)
         else:

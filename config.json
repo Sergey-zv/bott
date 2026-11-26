@@ -7,10 +7,11 @@
     "weights": "models/turtles.pt",
     "confidence": 0.35,
     "iou": 0.5,
-    "imgsz": 960,
+    "imgsz": 640,
     "device": "auto",
-    "max_det": 32,
-    "normalize_lighting": true
+    "max_det": 16,
+    "normalize_lighting": true,
+    "half": true
   },
   "exit_guard": {
     "enabled": true,
@@ -23,7 +24,8 @@
     "optional_weights": true,
     "confirm_frames": 2,
     "turn_step": 720,
-    "cooldown_seconds": 3.0
+    "cooldown_seconds": 3.0,
+    "refresh_seconds": 1.0
   },
   "ui_threshold": 0.72,
   "prompt_threshold": 0.52,
@@ -135,5 +137,25 @@
   "knife_slot": [
     0.224,
     0.48
-  ]
+  ],
+  "knife_available_threshold": 0.62,
+  "knife_slot_settle_seconds": 1.5,
+  "knife_slot_retry_seconds": 2.5,
+  "knife_slot_click_max_retries": 1,
+  "mmb_lock_tolerance_y": 0.35,
+  "mmb_verify_seconds": 0.9,
+  "mmb_retry_seconds": 0.6,
+  "mmb_fast_retries": 3,
+  "walk_steer_cone_fraction": 0.3,
+  "turn_stall_seconds": 0.9,
+  "approach_max_seconds": 40,
+  "approach_progress_window_seconds": 3.0,
+  "attack_max_seconds": 5.0,
+  "attack_close_steps_max": 6,
+  "attack_no_progress_seconds": 4.0,
+  "attack_reach_steps_max": 3,
+  "attack_reach_step": 0.18,
+  "mmb_recenter_tolerance": 0.1,
+  "mmb_recenter_tolerance_y": 0.16,
+  "mmb_recenter_after_attempts": 7
 }
