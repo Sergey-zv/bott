@@ -20,7 +20,9 @@ from vision import ROOT, Detection, Observation, Vision
 
 
 def config():
-    return json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
+    example = ROOT / "config.example.json"
+    src = example if example.is_file() else (ROOT / "config.json")
+    return json.loads(src.read_text(encoding="utf-8"))
 
 
 def world(**kwargs):
@@ -216,6 +218,182 @@ class ExitGuardRefreshTests(unittest.TestCase):
         self.assertEqual(first.exit_close, second.exit_close)
         self.assertEqual(len(second.exit_boxes), 2)
         self.assertTrue(third.exit_close)
+
+
+class RecoveryAndScanPacingTests(unittest.TestCase):
+    def test_approach_pending_timeout_does_not_stop_bot_or_drop_closing_target(self):
+        # Exact regression from user log (18:37:42 -> 18:37:56): distant turtle closing in
+        # with enemy_hp=True flickers to target=None, target_pending=True past approach_timeout.
+        bot = Controller(config())
+        bot.failures = bot.c["max_failures"] - 1
+        bot.transition("APPROACH", 0.0)
+        bot.engagement_id = 79
+        timeout = float(bot.c["approach_timeout"])
+        # Target grows steadily right up to approach_timeout.
+        bot.step(world(turtle=det(600, 300, 660, 350), target_id=79), 1.0)
+        bot.step(world(turtle=det(590, 290, 710, 380), target_id=79, enemy_hp=True), timeout - 0.5)
+        # Brief pending flicker past approach_timeout while closing + enemy_hp=True -> MUST NOT stop!
+        act = bot.step(world(turtle=None, target_id=79, target_pending=True, enemy_hp=True), timeout + 1.0)
+        self.assertNotEqual(act.kind, "stop")
+        self.assertEqual(bot.state, "APPROACH")
+        # Even past hard cap -> cleanly returns to SEARCH instead of STOPPED!
+        hard_cap = float(bot.c.get("approach_max_seconds", 40.0))
+        act_cap = bot.step(world(turtle=None, target_id=79, target_pending=True), hard_cap + 1.0)
+        self.assertNotEqual(act_cap.kind, "stop")
+        self.assertEqual(bot.state, "SEARCH")
+
+    def test_search_circle_lifts_camera_only_once_until_harvest(self):
+        # Even with legacy config search_circle_lift_max=2 and repeated APPROACH -> SEARCH
+        # bounces, camera lifts UP after a 360 scan ONLY ONCE, and after 2 extra empty circles
+        # safely drops back down once (never repeatedly lifts into the sky).
+        cfg = config()
+        cfg["search_circle_lift_max"] = 2
+        cfg["search_scan_360_counts"] = 1000
+        cfg["scan_step"] = 500
+        cfg["scan_settle_frames"] = 0
+        bot = Controller(cfg)
+        lifts_up = []
+        drops_down = []
+        t = 1.0
+        for step_idx in range(12):
+            act = bot.step(world(), t)
+            if act.kind == "move" and act.value[1] < 0:
+                lifts_up.append(act.value)
+            elif act.kind == "move" and act.value[1] > 0:
+                drops_down.append(act.value)
+            # Simulate distracting APPROACH -> SEARCH bounce without harvest.
+            if step_idx == 5:
+                bot.transition("APPROACH", t + 0.1)
+                bot.transition("SEARCH", t + 0.2)
+            t += 1.0
+        self.assertEqual(len(lifts_up), 1, f"Expected exactly 1 upward lift, got {lifts_up}")
+        self.assertEqual(len(drops_down), 1, f"Expected 1 safety drop after empty circles, got {drops_down}")
+        # After an actual confirmed harvest, one fresh lift is permitted again.
+        bot.transition("HARVEST", t)
+        bot.step(world(busy=True), t + 1.0)
+        for dt in (2.0, 2.5, 3.0):
+            bot.step(world(busy=False, harvest=False, green=False), t + dt)
+        self.assertEqual(bot.harvests, 1)
+        self.assertFalse(bot.search_circle_lifted)
+        self.assertFalse(bot.search_circle_dropped)
+
+    def test_search_scan_has_slower_pause_and_smooth_move_duration(self):
+        # Even if user's existing config.json still has legacy scan_interval=0.22 and no new keys,
+        # SEARCH waits >= 0.85s between turns and passes a smooth duration > 0 on scan moves.
+        cfg = config()
+        cfg.pop("search_scan_interval", None)
+        cfg.pop("scan_move_duration", None)
+        cfg["scan_interval"] = 0.22
+        cfg["scan_settle_frames"] = 0
+        bot = Controller(cfg)
+        act1 = bot.step(world(), 1.0)
+        self.assertEqual(act1.kind, "move")
+        self.assertGreaterEqual(act1.duration, 0.20)
+        # 0.5s later (< 0.85s pause) -> MUST hold still, not spin again!
+        act_wait = bot.step(world(), 1.5)
+        self.assertEqual(act_wait.kind, "release")
+        # 0.9s later (>= 0.85s pause) -> next smooth turn!
+        act2 = bot.step(world(), 1.9)
+        self.assertEqual(act2.kind, "move")
+        self.assertGreaterEqual(act2.duration, 0.20)
+
+    def test_target_lost_failures_expire_over_window_and_reset_after_kill(self):
+        # Scattered Target lost events over a long farming session (e.g. 1 every 10s) must
+        # expire out of the 30s sliding window instead of accumulating to STOPPED!
+        bot = Controller(config())
+        grace = float(bot.c.get("approach_grace_seconds", 2.2))
+        for i in range(15):
+            t0 = i * 10.0
+            bot.transition("APPROACH", t0)
+            act = bot.step(world(), t0 + grace + 0.5)
+            self.assertNotEqual(act.kind, "stop", f"Should not stop on scattered loss #{i}")
+            self.assertEqual(bot.state, "SEARCH")
+        # Real kill (ATTACK -> LOOT with attack_held > 0) clears accumulated failures immediately.
+        bot.transition("ATTACK", 200.0)
+        bot.attack_held = 2.16
+        bot.transition("LOOT", 203.0)
+        self.assertEqual(bot.failures, 0)
+        self.assertEqual(bot.failure_times, [])
+
+    def test_detect_sky_high_catches_sky_and_ignores_terrain(self):
+        from vision import detect_sky_high
+        # Pitched-up blue day sky, overcast sky, warm dawn sky, and dark-blue night sky -> True.
+        for bgr in ((225, 190, 140), (218, 212, 205), (195, 195, 225), (48, 32, 22)):
+            fr = np.full((720, 1280, 3), bgr, dtype=np.uint8)
+            hi, ratio = detect_sky_high(fr)
+            self.assertTrue(hi, f"Sky BGR={bgr} should trigger sky_high (ratio={ratio})")
+        # Pure black and textured brown/green ground -> False.
+        self.assertFalse(detect_sky_high(np.zeros((720, 1280, 3), dtype=np.uint8))[0])
+        rng = np.random.default_rng(7)
+        ground = np.clip(np.full((720, 1280, 3), (85, 115, 130), dtype=np.int16)
+                         + rng.integers(-45, 46, (720, 1280, 3)), 0, 255).astype(np.uint8)
+        self.assertFalse(detect_sky_high(ground)[0])
+
+    def test_sky_high_cancels_lift_and_drops_camera_down_in_search(self):
+        bot = Controller(config())
+        bot._request_camera_lift(now=10.0)
+        self.assertIsNotNone(bot.camera_lift)
+        # Frame 1 with sky_high=True cancels any pending upward lift.
+        bot.step(world(sky_high=True, sky_ratio=0.88), 11.5)
+        self.assertIsNone(bot.camera_lift)
+        # Frame 2 confirms sky_high -> pitches camera DOWN (dy > 0)!
+        act = bot.step(world(sky_high=True, sky_ratio=0.88), 12.0)
+        self.assertEqual(act.kind, "move")
+        self.assertEqual(act.value[0], 0)
+        self.assertGreater(act.value[1], 0)
+
+    def test_lost_nudge_drops_camera_down_when_sky_high(self):
+        # Bright sky glare hid the compass: lost_nudges MUST pitch DOWN (dy > 0), never UP!
+        bot = Controller(config())
+        bot.unknown_since = 0.0
+        bot.last_scan = -100.0
+        obs = Observation(hud=True, alive=True, world_visible=False, health_state="healthy",
+                          sky_high=True, sky_ratio=0.92)
+        act = bot.step(obs, now=2.0)
+        self.assertEqual(act.kind, "move")
+        self.assertEqual(act.value[0], 0)
+        self.assertGreater(act.value[1], 0)
+
+    def test_blind_damage_drops_camera_down_to_find_attacker(self):
+        # Case A: bitten while camera is pitched into the sky -> immediately drops camera DOWN!
+        bot = Controller(config())
+        bot.step(world(health_fraction=0.90, sky_high=True, sky_ratio=0.85), 1.0)
+        act = bot.step(world(health_fraction=0.82, sky_high=True, sky_ratio=0.85), 1.5)
+        self.assertEqual(act.kind, "move")
+        self.assertGreater(act.value[1], 0)
+        # Case B: bitten twice without seeing any turtle even without sky_high -> turns + drops DOWN!
+        bot2 = Controller(config())
+        bot2.step(world(health_fraction=0.95), 1.0)
+        act1 = bot2.step(world(health_fraction=0.88), 1.5)
+        self.assertEqual(act1.kind, "move")
+        act2 = bot2.step(world(health_fraction=0.80), 2.5)
+        self.assertEqual(act2.kind, "move")
+        self.assertGreater(act2.value[1], 0)
+
+    def test_far_turtle_from_search_walks_before_blind_mmb_and_caps_edge_turn(self):
+        # Exact regression from user log (22:30:01 & 22:30:16, bright-02.jpg):
+        # 1) Far turtle at dx=+217, w=0.047 (no soft reticle) spotted in SEARCH must NOT
+        #    immediately fire blind MMB (which resets camera 180 deg behind character when
+        #    character faces camera); it enters APPROACH and walks W first!
+        bot = Controller(config())
+        far_center = det(827, 334, 887, 370, score=0.56)  # cx=857 (dx=+217), w=60/1280=0.047, y2=0.514
+        for i in range(3):
+            act = bot.step(world(turtle=far_center, target_id=25), 1.0 + i * 0.35)
+        self.assertEqual(bot.state, "APPROACH")
+        self.assertNotEqual((act.kind, act.value), ("mouse_tap", "middle"))
+        act_walk = bot.step(world(turtle=far_center, target_id=25), 2.1)
+        self.assertEqual((act_walk.kind, act_walk.value), ("hold", "W"))
+        # 2) Far edge turtle at dx=+532, w=0.044 must turn by <= 160 px (not 399 px overshoot
+        #    that threw the turtle across the screen to dx=-574!).
+        bot2 = Controller(config())
+        far_edge = det(1144, 370, 1200, 398, score=0.66)  # cx=1172 (dx=+532), w=56/1280=0.044, y2=0.553
+        bot2.transition("APPROACH", 0.0)
+        bot2.engagement_id = 23
+        bot2.mmb_blind_delay_until = 5.0
+        act_turn = bot2.step(world(turtle=far_edge, target_id=23), 0.3)
+        self.assertEqual(act_turn.kind, "move")
+        self.assertGreater(act_turn.value[0], 0)
+        self.assertLessEqual(act_turn.value[0], 160)
 
 
 if __name__ == "__main__":

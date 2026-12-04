@@ -85,40 +85,100 @@ class MarkerDetector:
                             if arr.ndim == 2 and arr.shape[0] == arr.shape[1] and arr.std() >= .01:
                                 self.reticle_templates.append((kind, radius, arr))
 
-    def _detect_reticles(self, image):
+    def _detect_reticles(self, image, search_rois=None):
         height, width = image.shape[:2]
-        contrast = highpass(image)
-        sat_full = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)[:, :, 1]
+        max_half = max(tmpl.shape[0] // 2 for _, _, tmpl in self.reticle_templates)
+        valid_y1 = max(max_half, round(height * .14))
+        valid_y2 = min(height - max_half, round(height * .86))
+        if valid_y2 <= valid_y1 + 2:
+            return []
+        blur_pad = 8
+        chat_y = round(height * .64)
+        chat_x = round(width * .27)
+        hotbar_y = round(height * .75)
+        hotbar_x = round(width * .83)
+        kernel9 = np.ones((9, 9), np.uint8)
+        if search_rois:
+            # Merge & clamp caller-provided (x1, y1, x2, y2) search boxes to valid band.
+            clamped = []
+            for rx1, ry1, rx2, ry2 in search_rois:
+                cx1 = max(max_half, int(rx1))
+                cy1 = max(valid_y1, int(ry1))
+                cx2 = min(width - max_half, int(rx2))
+                cy2 = min(valid_y2, int(ry2))
+                if cx2 > cx1 + 4 and cy2 > cy1 + 4:
+                    clamped.append((cx1, cy1, cx2, cy2))
+            if not clamped:
+                return []
+            # If search boxes cover >65% of the active band, a single full-band pass is faster.
+            band_area = max(1, (width - 2 * max_half) * (valid_y2 - valid_y1))
+            roi_area = sum((x2 - x1) * (y2 - y1) for x1, y1, x2, y2 in clamped)
+            bands = [(max_half, valid_y1, width - max_half, valid_y2)] if roi_area > band_area * 0.65 else clamped
+        else:
+            bands = [(max_half, valid_y1, width - max_half, valid_y2)]
+
         hits = []
-        for kind, radius, tmpl in self.reticle_templates:
-            size = tmpl.shape[0]
-            half = size // 2
-            if height <= size + 2 or width <= size + 2:
-                continue
-            threshold = self.locked_threshold if kind == "locked" else self.soft_threshold
-            response = cv2.matchTemplate(contrast, tmpl, cv2.TM_CCOEFF_NORMED)
-            response[~np.isfinite(response)] = -1.0
-            response[:max(0, round(height * .14) - half), :] = -1.0
-            response[max(0, round(height * .86) - half):, :] = -1.0
-            # Exclude [Мир] chat box (bottom-left) and hotbar (bottom-right).
-            response[max(0, round(height * .64) - half):, :max(0, round(width * .27) - half)] = -1.0
-            response[max(0, round(height * .75) - half):, max(0, round(width * .83) - half):] = -1.0
-            center_sat = sat_full[half:height - half, half:width - half]
-            response[center_sat > self.max_center_saturation + 15.0] = -1.0
-            local = response >= cv2.dilate(response, np.ones((9, 9), np.uint8))
-            ys, xs = np.where(local & (response >= threshold))
-            if not len(xs):
-                continue
-            scores = response[ys, xs]
-            for index in np.argsort(scores)[-12:]:
-                score = float(scores[index])
-                cx = int(xs[index] + half)
-                cy = int(ys[index] + half)
-                patch_sat = sat_full[max(0, cy - 1):cy + 2, max(0, cx - 1):cx + 2]
-                if patch_sat.size and float(np.median(patch_sat)) > self.max_center_saturation:
+        for vx1, vy1, vx2, vy2 in bands:
+            roi_x1 = max(0, vx1 - max_half - blur_pad)
+            roi_y1 = max(0, vy1 - max_half - blur_pad)
+            roi_x2 = min(width, vx2 + max_half + blur_pad)
+            roi_y2 = min(height, vy2 + max_half + blur_pad)
+            roi_bgr = image[roi_y1:roi_y2, roi_x1:roi_x2]
+            contrast_roi = highpass(roi_bgr)
+            sat_roi = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2HSV)[:, :, 1]
+            for kind, radius, tmpl in self.reticle_templates:
+                size = tmpl.shape[0]
+                half = size // 2
+                if height <= size + 2 or width <= size + 2:
                     continue
-                if score <= 1.0001:
-                    hits.append(Marker(float(cx), float(cy), radius, min(1.0, score), score - threshold, kind=kind))
+                sub_x1 = max(0, vx1 - half - roi_x1)
+                sub_y1 = max(0, vy1 - half - roi_y1)
+                sub_x2 = min(contrast_roi.shape[1], vx2 + (size - 1 - half) - roi_x1)
+                sub_y2 = min(contrast_roi.shape[0], vy2 + (size - 1 - half) - roi_y1)
+                if sub_y2 - sub_y1 < size or sub_x2 - sub_x1 < size:
+                    continue
+                sub_contrast = contrast_roi[sub_y1:sub_y2, sub_x1:sub_x2]
+                threshold = self.locked_threshold if kind == "locked" else self.soft_threshold
+                response = cv2.matchTemplate(sub_contrast, tmpl, cv2.TM_CCOEFF_NORMED)
+                _, raw_max, _, _ = cv2.minMaxLoc(response)
+                if math.isfinite(raw_max) and raw_max < threshold:
+                    continue
+                response[~np.isfinite(response)] = -1.0
+                base_cx = roi_x1 + sub_x1 + half
+                base_cy = roi_y1 + sub_y1 + half
+                rh, rw = response.shape
+                # Exclude [Мир] chat box (bottom-left) and hotbar (bottom-right).
+                cy_chat = max(0, chat_y - base_cy)
+                cx_chat = max(0, chat_x - base_cx)
+                if cy_chat < rh and cx_chat > 0:
+                    response[cy_chat:, :min(rw, cx_chat)] = -1.0
+                cy_hot = max(0, hotbar_y - base_cy)
+                cx_hot = max(0, hotbar_x - base_cx)
+                if cy_hot < rh and cx_hot < rw:
+                    response[cy_hot:, cx_hot:] = -1.0
+                sat_y1 = sub_y1 + half
+                sat_x1 = sub_x1 + half
+                center_sat = sat_roi[sat_y1:sat_y1 + rh, sat_x1:sat_x1 + rw]
+                response[center_sat > self.max_center_saturation + 15.0] = -1.0
+                _, masked_max, _, _ = cv2.minMaxLoc(response)
+                if masked_max < threshold:
+                    continue
+                local = response >= cv2.dilate(response, kernel9)
+                ys, xs = np.where(local & (response >= threshold))
+                if not len(xs):
+                    continue
+                scores = response[ys, xs]
+                for index in np.argsort(scores)[-12:]:
+                    score = float(scores[index])
+                    cx = int(xs[index] + base_cx)
+                    cy = int(ys[index] + base_cy)
+                    ry_local = cy - roi_y1
+                    rx_local = cx - roi_x1
+                    patch_sat = sat_roi[max(0, ry_local - 1):ry_local + 2, max(0, rx_local - 1):rx_local + 2]
+                    if patch_sat.size and float(np.median(patch_sat)) > self.max_center_saturation:
+                        continue
+                    if score <= 1.0001:
+                        hits.append(Marker(float(cx), float(cy), radius, min(1.0, score), score - threshold, kind=kind))
         # Highest template match wins at each position (break exact ties in favor of "locked").
         accepted = []
         for marker in sorted(hits, key=lambda h: (h.score, 1 if h.kind == "locked" else 0), reverse=True):
@@ -126,14 +186,14 @@ class MarkerDetector:
                 accepted.append(marker)
         return accepted[:8]
 
-    def detect(self, image):
+    def detect(self, image, search_rois=None):
         if image.dtype != np.uint8 or image.ndim != 3 or image.shape[2] != 3:
             raise ValueError("Marker input must be uint8 BGR")
         height, width = image.shape[:2]
         if min(height, width) < 64:
             return []
         if self.reticle_templates:
-            return self._detect_reticles(image)
+            return self._detect_reticles(image, search_rois=search_rois)
         contrast = highpass(image)
         squared = contrast * contrast
         hits = []

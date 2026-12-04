@@ -11,7 +11,9 @@ from vision import ROOT, Detection, Observation, Vision, read_image
 
 
 def cfg():
-    c = json.loads((ROOT / "config.json").read_text("utf-8"))
+    example = ROOT / "config.example.json"
+    src = example if example.is_file() else (ROOT / "config.json")
+    c = json.loads(src.read_text("utf-8"))
     c["exit_guard"]["enabled"] = False
     return c
 

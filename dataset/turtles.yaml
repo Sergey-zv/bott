@@ -1,4 +1,4 @@
-path: "C:/Users/Andromeda/Documents/archeage-turtle-bot/dataset"
+path: "C:/Users/Andromeda/Documents/archeage-turtle-bot1/dataset"
 train: train.txt
 val: val.txt
 test: test.txt

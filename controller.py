@@ -23,6 +23,7 @@ class Controller:
         self.last_scan = -100
         self.unknown_since = None
         self.failures = 0
+        self.failure_times = []
         self.harvests = 0
         self.saw_busy = False
         self.reason = ""
@@ -43,10 +44,19 @@ class Controller:
         self.attack_lost_retries = 0
         # Рывки камерой, когда игровой экран не распознан (см. ветку unknown)
         self.lost_nudges = 0
-        # Полный оборот в SEARCH без цели: сколько уже повернули и сколько раз поднимали
-        # камеру. См. блок поиска в SEARCH (search_scan_360_counts / search_circle_lift_max).
+        # Полный оборот в SEARCH без цели: сколько уже повернули и поднимали ли уже
+        # камеру. Подымаем строго 1 раз за цикл до следующей разделки.
         self.search_scan_counts = 0
         self.search_lifts = 0
+        self.search_circle_lifted = False
+        self.search_empty_circles_after_lift = 0
+        self.search_circle_dropped = False
+        # Защита от задраной в небо камеры: визуальный детектор неба + слепые удары.
+        self.sky_high_streak = 0
+        self.last_sky_drop_at = -100.0
+        self.sky_drops_in_row = 0
+        self.damage_blind_hits = 0
+        self.damage_blind_last_at = -100.0
         self.last_seen_side = 1
         self.loot_last_seen = 0
         self.loot_arrived_since = None
@@ -92,6 +102,7 @@ class Controller:
         self.exit_streak = 0
         self.exit_cooldown_until = -100.0
         self.next_mmb_at = -100.0
+        self.mmb_blind_delay_until = -100.0
         self.mmb_attempts = 0
         self.mmb_tap_at = None
         self.mmb_failed_taps = 0
@@ -122,6 +133,10 @@ class Controller:
         self.loot_f_taps = 0
         self.loot_last_f = now
         self.loot_from_kill = (state == "LOOT" and prev_state == "ATTACK")
+        if self.loot_from_kill and self.attack_held > 0:
+            # Реальный завершённый бой сбрасывает накопившиеся старые потери цели.
+            self.failure_times.clear()
+            self.failures = 0
         self.loot_needs_nudge = (state == "LOOT" and prev_state == "HARVEST")
         self.loot_turn_green_pos = None
         self.loot_static_turns = 0
@@ -148,9 +163,10 @@ class Controller:
             self.engagement_id = None
             self.last_camera_turn_at = None
             self.exit_streak = 0
-            # Новая серия поиска: оборот начинаем считать заново
+            # Новая серия поиска: счётчик градусов начинаем заново, но search_circle_lifted
+            # НЕ сбрасываем, чтобы при частых переходах APPROACH/LOOT -> SEARCH камера не
+            # задиралась вверх бесконечно (сбрасывается только после разделки).
             self.search_scan_counts = 0
-            self.search_lifts = 0
             self.mmb_attempts = 0
             self.mmb_failed_taps = 0
             self.mmb_tap_at = None
@@ -159,6 +175,7 @@ class Controller:
             # progress window instead of carrying exhausted counters across targets.
             self.approach_best_w = 0.0
             self.approach_best_at = None
+            self.mmb_blind_delay_until = -100.0
             self.mmb_attempts = 0
             self.mmb_failed_taps = 0
             self.mmb_tap_at = None
@@ -198,9 +215,18 @@ class Controller:
         return Action("stop", reason)
 
     def fail_target(self, now, reason):
-        self.failures += 1
+        # Считаем только провалы внутри скользящего окна (по умолчанию 30 с), чтобы
+        # редкие «Target lost» за долгую сессию фарма не накапливались до остановки бота.
+        window = float(self.c.get("failure_window_seconds", 30.0))
+        if window > 0:
+            self.failure_times = [t for t in self.failure_times if (now - t) <= window]
+        self.failure_times.append(now)
+        self.failures = len(self.failure_times)
         if self.failures >= self.c["max_failures"]:
-            return self.stop(reason)
+            if self.c.get("stop_on_target_failures", True):
+                return self.stop(reason)
+            self.failure_times.clear()
+            self.failures = 0
         self.last_scan = -100
         return self.transition("SEARCH", now, 0.5)
 
@@ -243,18 +269,21 @@ class Controller:
             "at": now + float(self.c.get("camera_lift_delay_seconds", 1.2)),
         }
 
-    def _search_circle_step(self, turned_pixels):
-        """Один полный оборот в SEARCH без цели — поднимаем камеру выше.
+    def _camera_up_sign(self):
+        return -1 if self.c.get("camera_lift_up", True) else 1
 
-        Идея: черепахи хорошо видны сверху. Если бот прокрутился на 360 градусов
-        (search_scan_360_counts пикселей) и не нашёл ни одной, он смотрит слишком
-        низко — поднимаем взгляд на lost_camera_lift_pixels (по умолчанию 290).
-        Через search_circle_lift_max таких подъёмов камера уже смотрит в небо,
-        поэтому следующий оборот опускает её обратно (качели вверх-вниз).
+    def _search_circle_step(self, turned_pixels, obs=None):
+        """Один полный оборот в SEARCH без цели — аккуратный подъём 1 раз и защита от неба.
+
+        После 1-го полного оборота без черепах приподнимаем взгляд на умеренные
+        search_circle_lift_pixels (120 px, а не резкие 290 px) ОДИН раз — если только
+        камера уже не смотрит в небо (obs.sky_high). Если после подъёма прошло ещё
+        search_empty_circles_before_drop (2) полных пустых круга — мягко опускаем
+        камеру обратно вниз на землю, чтобы не застрять взглядом над головами черепах.
         """
         if not self.c.get("search_circle_lift", True):
             return None
-        lift = abs(int(self.c.get("lost_camera_lift_pixels", 290)))
+        lift = abs(int(self.c.get("search_circle_lift_pixels", 120)))
         if not lift:
             return None
         self.search_scan_counts += turned_pixels
@@ -262,14 +291,72 @@ class Controller:
         if full_circle <= 0 or self.search_scan_counts < full_circle:
             return None
         self.search_scan_counts = 0
-        max_lifts = max(1, int(self.c.get("search_circle_lift_max", 2)))
-        up = -1 if self.c.get("camera_lift_up", True) else 1
+        up = self._camera_up_sign()
+        move_dur = float(self.c.get("scan_move_duration", 0.22))
+        if obs is not None and getattr(obs, "sky_high", False):
+            # Уже смотрим в небо — вместо подъёма опускаем взгляд к земле!
+            self.search_circle_lifted = True
+            drop = abs(int(self.c.get("sky_drop_pixels", 180)))
+            return Action("move", (0, -up * drop), duration=move_dur)
+        if self.search_circle_lifted:
+            # Уже поднимали камеру: если после этого ещё 2 круга никого не видно,
+            # возможно взгляд всё-таки высоковат — мягко опускаем обратно 1 раз.
+            empty_limit = int(self.c.get("search_empty_circles_before_drop", 2))
+            if empty_limit > 0 and not self.search_circle_dropped:
+                self.search_empty_circles_after_lift += 1
+                if self.search_empty_circles_after_lift >= empty_limit:
+                    self.search_circle_dropped = True
+                    drop = abs(int(self.c.get("search_circle_drop_pixels", 220)))
+                    return Action("move", (0, -up * drop), duration=move_dur)
+            return None
+        max_lifts = int(self.c.get("search_circle_lift_max", 1))
+        if max_lifts <= 0:
+            return None
+        effective_max = max_lifts if self.c.get("search_circle_lift_repeat", False) else 1
+        if self.search_lifts >= effective_max:
+            self.search_circle_lifted = True
+            return None
         self.search_lifts += 1
-        if self.search_lifts <= max_lifts:
-            return Action("move", (0, up * lift))
-        # Хватит смотреть в небо: возвращаем камеру на прежний уровень
-        self.search_lifts = 0
-        return Action("move", (0, -up * lift))
+        if self.search_lifts >= effective_max:
+            self.search_circle_lifted = True
+        return Action("move", (0, up * lift), duration=move_dur)
+
+    def _sky_pitch_recovery_step(self, obs, now):
+        """Определяем, что камера задрана слишком высоко (в небо), и плавно опускаем вниз."""
+        if not self.c.get("sky_pitch_recovery", True):
+            return None
+        if (obs.equipment or obs.knife_list or obs.busy or obs.harvest
+                or obs.turtle is not None or obs.green or self.state == "STOPPED"):
+            self.sky_high_streak = 0
+            self.sky_drops_in_row = 0
+            return None
+        if not getattr(obs, "sky_high", False):
+            self.sky_high_streak = 0
+            self.sky_drops_in_row = 0
+            return None
+        # Камера смотрит в небо — сразу отменяем любой запланированный подъём вверх!
+        self.camera_lift = None
+        self.sky_high_streak += 1
+        if self.state != "SEARCH":
+            return None
+        confirm = max(1, int(self.c.get("sky_confirm_frames", 2)))
+        if self.sky_high_streak < confirm:
+            return None
+        cooldown = float(self.c.get("sky_drop_cooldown_seconds", 0.65))
+        if now - self.last_sky_drop_at < cooldown:
+            return None
+        max_drops = max(1, int(self.c.get("sky_max_consecutive_drops", 5)))
+        if self.sky_drops_in_row >= max_drops:
+            return None
+        self.last_sky_drop_at = now
+        self.last_camera_turn_at = now
+        self.last_scan = now
+        self.sky_drops_in_row += 1
+        self.search_circle_lifted = True
+        down = -self._camera_up_sign()
+        drop = abs(int(self.c.get("sky_drop_pixels", 180)))
+        move_dur = float(self.c.get("scan_move_duration", 0.18))
+        return Action("move", (0, down * drop), duration=move_dur)
 
     def _camera_lift_step(self, obs, now):
         """Выдать очередной шаг подъёма камеры или None, если поднимать нечего.
@@ -281,8 +368,10 @@ class Controller:
         lift = self.camera_lift
         if lift is None:
             return None
-        if obs.enemy_hp or obs.busy or obs.harvest or self.state == "STOPPED":
-            # Реальная помеха: бой или новая разделка — подъём отменяем, чтобы не сбить прицел.
+        if (obs.enemy_hp or obs.busy or obs.harvest or obs.missing_knife
+                or obs.equipment or obs.knife_list or getattr(obs, "sky_high", False)
+                or self.state == "STOPPED"):
+            # Реальная помеха (бой/меню/разделка) или камера уже задрана в небо — отменяем подъём.
             self.camera_lift = None
             return None
         max_wait = float(self.c.get("camera_lift_max_wait_seconds", 12.0))
@@ -383,6 +472,29 @@ class Controller:
                 return True
         return False
 
+    def notify_camera_move(self, dx, dy=0):
+        """Shift or prune 2D screen-space recent_kills when the camera rotates."""
+        if not self.recent_kills or (not dx and not dy):
+            return
+        if not (math.isfinite(dx) and math.isfinite(dy)):
+            return
+        # Large camera sweep invalidates old 2D screen coordinates completely.
+        if abs(dx) >= 360 or abs(dy) >= 240:
+            self.recent_kills.clear()
+            return
+        width, height = self._frame_size()
+        gain_x = float(self.c.get("mouse_gain_x", 0.75))
+        shift_x = (-float(dx) / gain_x) if gain_x > 0.05 else 0.0
+        gain_y = float(self.c.get("mouse_gain_y", 0.0))
+        sign_y = -1.0 if self.c.get("invert_y", False) else 1.0
+        shift_y = (-float(dy) / (gain_y * sign_y)) if gain_y > 0.05 else 0.0
+        updated = []
+        for ox, oy, ow, oh, expires in self.recent_kills:
+            nx, ny = ox + shift_x, oy + shift_y
+            if -ow <= nx <= width + ow and -oh <= ny <= height + oh:
+                updated.append((nx, ny, ow, oh, expires))
+        self.recent_kills = updated
+
     def _clear_combat_threat(self, obs):
         self.last_damage_at = -100.0
         self.under_attack_until = -100.0
@@ -432,6 +544,8 @@ class Controller:
             return None
         has_soft = self._soft_reticle_for_target(obs, target) is not None
         if not has_soft:
+            if now < self.mmb_blind_delay_until:
+                return None
             if not (allow_turtle_lock and self.c.get("mmb_lock_on_turtle", True) and target is not None):
                 return None
             max_attempts = int(self.c.get("mmb_max_attempts", 10))
@@ -489,9 +603,9 @@ class Controller:
         )
 
     def _move_toward(self, point, now, allow_walk=True, cone_fraction=None, pulse=None,
-                     keep_held=True, walk_assist=False):
+                     keep_held=True, walk_assist=False, max_turn_x=None, move_duration=0.0):
         width, _ = self._frame_size()
-        dx, _, mdx, mdy = self._aim_delta(point)
+        dx, _, mdx, mdy = self._aim_delta(point, max_x=max_turn_x)
         cone = self.c.get("steer_cone_fraction", 0.22) if cone_fraction is None else cone_fraction
         steer_cone = width * cone
         walk_pulse = self.c["approach_pulse"] if pulse is None else pulse
@@ -517,7 +631,7 @@ class Controller:
         if abs(dx) > steer_cone or not allow_walk:
             if mdx or mdy:
                 self.last_camera_turn_at = now
-                return Action("move", (mdx, mdy))
+                return Action("move", (mdx, mdy), duration=float(move_duration or 0.0))
             return Action("release")
         steer = self._steer_delta(point)
         if steer is not None:
@@ -558,6 +672,8 @@ class Controller:
         # Страховка: даже при живом доказательстве (промпт/детекция) бесконечно «слепнуть»
         # нельзя — если компас не вернулся за unknown_hard_timeout, останавливаемся.
         if world_ready:
+            if self.lost_nudges > 0:
+                self.last_scan = -100
             self.blind_since = None
             self.lost_nudges = 0
         elif screen_alive and not menu_state:
@@ -596,11 +712,13 @@ class Controller:
                 self.last_camera_turn_at = now
                 self.lost_nudges += 1
                 if self.lost_nudges % 2 == 1:
-                    # Чаще всего компас «пропадает» не из-за глюка, а потому что камера
-                    # смотрит в землю (например, осталась вниз после разделки). Тогда
-                    # крутить по горизонтали бесполезно — поднимаем взгляд.
+                    # Если вверху кадра сплошное небо/блик — камера задрана слишком высоко,
+                    # нужно опустить взгляд вниз к земле; иначе камера смотрит в землю — поднимаем.
                     lift = int(self.c.get("lost_camera_lift_pixels", 180))
-                    return Action("move", (0, -lift))
+                    if getattr(obs, "sky_high", False):
+                        down = -self._camera_up_sign()
+                        return Action("move", (0, down * abs(lift)))
+                    return Action("move", (0, -abs(lift)))
                 direction = int(self.c.get("scan_direction", 1))
                 direction = direction if direction in (-1, 1) else self.last_seen_side
                 return Action("move", (240 * direction, 0))
@@ -643,8 +761,16 @@ class Controller:
             self.last_damage_at = now
             self.under_attack_until = now + 3.5
 
+        if obs.turtle is not None or obs.enemy_hp:
+            self.damage_blind_hits = 0
+
         if now < self.next_at and not took_damage:
             return Action("release")
+
+        # Если камера задрана слишком высоко в небо — плавно опускаем её к земле.
+        sky_action = self._sky_pitch_recovery_step(obs, now)
+        if sky_action is not None:
+            return sky_action
 
         # Плавный подъём камеры после добычи (несколько коротких движений мыши вверх).
         lift_action = self._camera_lift_step(obs, now)
@@ -687,6 +813,22 @@ class Controller:
                     self.transition("SEARCH", now)
                     self.last_scan = now
                     self.last_camera_turn_at = now
+                    if now - self.damage_blind_last_at > 8.0:
+                        self.damage_blind_hits = 0
+                    self.damage_blind_hits += 1
+                    self.damage_blind_last_at = now
+                    down = -self._camera_up_sign()
+                    drop = abs(int(self.c.get("damage_camera_drop_pixels", 220)))
+                    if getattr(obs, "sky_high", False):
+                        # Камера смотрит в небо, а под ногами нас бьют — срочно опускаем взгляд!
+                        self.camera_lift = None
+                        self.search_circle_lifted = True
+                        return Action("move", (0, down * drop), duration=0.14)
+                    if self.damage_blind_hits >= 2:
+                        # Второй удар подряд без видимого врага: опускаем камеру + разворачиваемся.
+                        self.camera_lift = None
+                        self.search_circle_lifted = True
+                        return Action("move", (self.c["scan_step"] * self.last_seen_side, down * drop), duration=0.16)
                     return Action("move", (self.c["scan_step"] * self.last_seen_side, 0))
                 self.attack_started_with_green = bool(obs.green)
                 self.engagement_id = obs.target_id
@@ -735,6 +877,11 @@ class Controller:
                 if self.confirmed(not obs.harvest):
                     self.harvests += 1
                     self._request_camera_lift(now)
+                    self.search_circle_lifted = False
+                    self.search_lifts = 0
+                    self.search_empty_circles_after_lift = 0
+                    self.search_circle_dropped = False
+                    self.failure_times.clear()
                     self.failures = 0
                     self._record_recent_kill(obs.turtle or self.last_attack_target, now, ttl=6.0)
                     delay = 0.35 if (obs.green and obs.green_center is not None) else 0.85
@@ -761,6 +908,16 @@ class Controller:
                     self.ignore_green_until = now + 5.0
                 # Carcass already vanished or unreachable after retry -> resume hunting
                 # cleanly instead of bouncing LOOT <-> HARVEST back and forth.
+                if not obs.green:
+                    self.search_circle_lifted = False
+                    self.search_lifts = 0
+                    self.search_empty_circles_after_lift = 0
+                    self.search_circle_dropped = False
+                    if self.failure_times:
+                        self.failure_times.pop(0)
+                        self.failures = len(self.failure_times)
+                    else:
+                        self.failures = max(0, self.failures - 1)
                 self._record_recent_kill(obs.turtle or self.last_attack_target, now, ttl=6.0)
                 return self.transition("SEARCH", now, 0.5)
             if now - self.entered > self.c["harvest_timeout"]:
@@ -779,10 +936,23 @@ class Controller:
         if self.state in ("APPROACH", "ATTACK"):
             camera_locked = self._is_camera_locked(obs)
             if target is None and obs.target_pending:
-                if now - self.entered > self.c[
-                    "attack_timeout" if self.state == "ATTACK" else "approach_timeout"
-                ]:
-                    return self.fail_target(now, "Target recovery timed out")
+                if self.state == "APPROACH":
+                    progress_window = float(self.c.get("approach_progress_window_seconds", 3.0))
+                    closing = (self.approach_best_at is not None
+                               and (now - self.approach_best_at) <= progress_window)
+                    hard_cap = float(self.c.get("approach_max_seconds", 40.0))
+                    timed_out = (
+                        now - self.entered > hard_cap
+                        or (now - self.entered > self.c["approach_timeout"]
+                            and not closing and not obs.enemy_hp and not camera_locked)
+                    )
+                    if timed_out:
+                        # Потеря далёкой цели на подходе (pending) не должна аварийно
+                        # останавливать фарм: спокойно сбрасываем цель и ищем новую.
+                        self.last_scan = -100
+                        return self.transition("SEARCH", now, 0.5)
+                elif now - self.entered > self.c["attack_timeout"]:
+                    return self.fail_attack_target(now, "Target recovery timed out")
                 # During an active attack, VFX/hair often briefly hide the turtle shell:
                 # keep attacking if camera is locked onto the live target, the enemy HP bar is
                 # visible, we JUST took a bite (< 0.95s ago), OR inside the brief blind window.
@@ -916,14 +1086,17 @@ class Controller:
                 self.scan_settle_remaining = 0
                 self.previous_target = center
                 self.engagement_id = obs.target_id
+                far_walk_w = float(self.c.get("mmb_far_walk_first_width", 0.075))
+                w_frac = target.box[2] / width
+                has_soft = self._soft_reticle_for_target(obs, target) is not None
                 fast_turtle_lock = (
                     self.c.get("mmb_lock_on_turtle", True)
                     and target.score >= 0.85
+                    and w_frac >= float(self.c.get("fast_lock_min_width", 0.052))
                     and abs(center[0] - width * 0.5) <= width * 0.22
                     and not self._green_near_target(obs, target)
                 )
-                if ((not self._is_camera_locked(obs)
-                     and self._soft_reticle_for_target(obs, target) is not None)
+                if ((not self._is_camera_locked(obs) and has_soft)
                         or fast_turtle_lock):
                     self.transition("APPROACH", now)
                     self.engagement_id = obs.target_id
@@ -934,6 +1107,14 @@ class Controller:
                 if self.stable >= self.c["stable_frames"]:
                     self.transition("APPROACH", now)
                     self.engagement_id = obs.target_id
+                    if not has_soft and w_frac < far_walk_w:
+                        # Далёкая черепаха (w < 0.075) без мягкого прицела ⊙: не жмём слепой СКМ
+                        # до первого шага W, иначе когда персонаж стоит лицом к камере, игра
+                        # сбросит камеру на 180° назад за спину персонажа и потеряет черепаху!
+                        self.mmb_blind_delay_until = now + float(
+                            self.c.get("mmb_far_walk_first_seconds", 1.8)
+                        )
+                        return Action("release")
                     mmb_act = self._try_mmb_lock(obs, target, now, allow_turtle_lock=True)
                     if mmb_act is not None:
                         return mmb_act
@@ -963,17 +1144,21 @@ class Controller:
                 # Hold the camera still for a clean unblurred frame after each scan turn.
                 self.scan_settle_remaining -= 1
                 return Action("release")
-            if now - self.last_scan >= self.c["scan_interval"]:
+            search_interval = float(
+                self.c.get("search_scan_interval", max(float(self.c["scan_interval"]), 0.85))
+            )
+            if now - self.last_scan >= search_interval:
                 self.last_scan = now
                 self.last_camera_turn_at = now
                 self.scan_settle_remaining = int(self.c.get("scan_settle_frames", 1))
                 fixed_dir = int(self.c.get("scan_direction", 0))
                 direction = fixed_dir if fixed_dir in (-1, 1) else self.last_seen_side
                 step = int(self.c["scan_step"])
-                lift_action = self._search_circle_step(abs(step))
+                lift_action = self._search_circle_step(abs(step), obs=obs)
                 if lift_action is not None:
                     return lift_action
-                return Action("move", (step * direction, 0))
+                move_dur = float(self.c.get("scan_move_duration", 0.22))
+                return Action("move", (step * direction, 0), duration=move_dur)
             return Action("release")
 
         if self.state == "APPROACH":
@@ -1076,14 +1261,21 @@ class Controller:
                 else:
                     close_pulse = float(self.c.get("approach_close_pulse", 0.14))
                     act = Action("hold", self.c["forward_key"], close_pulse, keep_held=False)
-            elif w_frac < 0.095 and y2_frac < 0.50:
-                act = self._move_toward(target.center, now, allow_walk=True, walk_assist=True)
+            elif w_frac < 0.095 and y2_frac < 0.62:
+                far_turn = int(self.c.get("far_approach_max_turn_x", 160))
+                act = self._move_toward(
+                    target.center, now, allow_walk=True, walk_assist=True,
+                    max_turn_x=far_turn, move_duration=0.14,
+                )
             else:
                 # Medium/close approach braking zone: discrete non-held steps so slow YOLO
                 # inference (~400ms) never sprints straight past the turtle!
                 close_pulse = float(self.c.get("approach_close_pulse", 0.14))
-                act = self._move_toward(target.center, now, allow_walk=True, pulse=close_pulse,
-                                        keep_held=False, walk_assist=True)
+                mid_turn = int(self.c.get("approach_max_turn_x", 240))
+                act = self._move_toward(
+                    target.center, now, allow_walk=True, pulse=close_pulse,
+                    keep_held=False, walk_assist=True, max_turn_x=mid_turn,
+                )
             if act.kind == "hold" and act.value == self.c["forward_key"]:
                 self.approach_walked = True
             return act
@@ -1577,7 +1769,10 @@ class Controller:
             if self.scan_settle_remaining > 0:
                 self.scan_settle_remaining -= 1
                 return Action("release")
-            if now - self.loot_last_scan >= self.c["scan_interval"]:
+            loot_interval = float(
+                self.c.get("loot_scan_interval", max(float(self.c["scan_interval"]), 0.45))
+            )
+            if now - self.loot_last_scan >= loot_interval:
                 self.loot_last_scan = now
                 self.last_camera_turn_at = now
                 self.scan_settle_remaining = int(self.c.get("scan_settle_frames", 1))
@@ -1585,7 +1780,8 @@ class Controller:
                 fixed_dir = int(self.c.get("scan_direction", 0))
                 direction = fixed_dir if fixed_dir in (-1, 1) else self.last_seen_side
                 self.loot_scan_counts += abs(step)
-                return Action("move", (step * direction, 0))
+                move_dur = float(self.c.get("scan_move_duration", 0.22))
+                return Action("move", (step * direction, 0), duration=move_dur)
             return Action("release")
 
         return self.stop(f"Unknown state: {self.state}")

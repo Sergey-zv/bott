@@ -277,11 +277,11 @@ srok.cmd безопасен, он НЕ активирует сборку.
 
 КОРОТКАЯ ШПАРГАЛКА (всё вместе, копировать по одной строке)
 -----------------------------------------------------------
-> cd /d "C:\Users\Andromeda\Documents\archeage-turtle-bot1"
-> .venv\Scripts\python.exe -m unittest test_make_sale_build
-> .venv\Scripts\python.exe make_sale_build.py --minutes 60
-> dist\ArchBot-60m\srok.cmd
-> dir /b dist\ArchBot-60m
+.venv\Scripts\python.exe make_sale_build.py --days 7 --cuda --with-policy
+
+ .venv\Scripts\python.exe make_sale_build.py --minutes 900 --with-policy
+ dist\ArchBot-60m\srok.cmd
+ dir /b dist\ArchBot-60m
 
 Итог: покупателю уходит  dist\ArchBot-60m.zip
 

@@ -1,33 +1,54 @@
-# Python
+# ============================================================
+#  archeage-turtle-bot (Sergey-zv/bott) — .gitignore
+#  В репозитории остаются: исходники, .cmd, models\, flower_shots\,
+#  dataset\ (images+labels), dataset_flowers\, config.json
+# ============================================================
+
+# --- Python ---
 __pycache__/
-*.pyc
+*.py[cod]
 *.pyo
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
 
-# Virtual environment
+# --- Virtualenv ---
 .venv/
+venv/
 
-# Ultralytics cache
-.ultralytics/
-
-# Generated / heavy / session artifacts
-dist/
-diagnostics/
-recordings/
-training/
-runs/
+# --- IDE / OS ---
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
+desktop.ini
 *.log
 
-# Dataset scratch: ultralytics cache and debug previews (labels + images already tracked)
+# --- Локальные сборки / кэш / мусор ---
+.build_cache/
+dist/
+diagnostics/
+.ultralytics/
+runs/
+
+# --- Записи и данные сессий (генерируются) ---
+recordings/
+demos/
+training/
+
+# --- Датасет: только временный кэш, НЕ картинки и НЕ метки ---
 dataset/labels/*.cache
 dataset/previews/
 **/train_aug/
 
-# OS / editor
-Thumbs.db
-.DS_Store
-.vscode/
-.idea/
-
-# Temp / one-off scripts
+# --- Временные одноразовые скрипты ---
 _build_frames.py
 _sweep_live.py
+
+# --- НИЧЕГО из этого НЕ игнорируется (намеренно трекается) ---
+# config.json            — боевой конфиг (калибровка пользователя)
+# models/                — веса YOLO, marker_svm.xml, exit_guard.pt
+# flower_shots/          — эталонные скриншоты цветов
+# dataset/ (images+labels) — обучающая выборка черепах
+# dataset_flowers/       — выборка для сборщика цветов

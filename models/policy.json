@@ -1,0 +1,134 @@
+{
+  "schema_version": 1,
+  "trained_at": "2026-11-28T08:49:38.516848+00:00",
+  "backend": "torch",
+  "history_len": 6,
+  "per_frame_features": 52,
+  "input_dim": 312,
+  "hidden_sizes": [
+    128,
+    64
+  ],
+  "action_classes": [
+    "IDLE",
+    "WALK_W",
+    "WALK_S",
+    "STRAFE_A",
+    "STRAFE_D",
+    "TURN",
+    "ATTACK",
+    "LOCK",
+    "HARVEST",
+    "SKILL_R"
+  ],
+  "total_samples": 1229,
+  "train_samples": 1045,
+  "val_samples": 184,
+  "sessions_used": [
+    "demo-20261128-154016"
+  ],
+  "session_count": 1,
+  "source_counts": {
+    "demo": 1229
+  },
+  "action_counts": {
+    "IDLE": 425,
+    "TURN": 283,
+    "LOCK": 31,
+    "WALK_W": 396,
+    "ATTACK": 66,
+    "HARVEST": 28
+  },
+  "correction_weight": 3.0,
+  "metrics": {
+    "backend": "torch",
+    "train": {
+      "samples": 1045,
+      "accuracy": 0.9943,
+      "macro_f1": 0.9966,
+      "mouse_mae_px": 29.1,
+      "per_action": {
+        "IDLE": {
+          "support": 362,
+          "precision": 0.994,
+          "recall": 0.989,
+          "f1": 0.992
+        },
+        "WALK_W": {
+          "support": 348,
+          "precision": 0.997,
+          "recall": 1.0,
+          "f1": 0.999
+        },
+        "TURN": {
+          "support": 229,
+          "precision": 0.987,
+          "recall": 0.991,
+          "f1": 0.989
+        },
+        "ATTACK": {
+          "support": 56,
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0
+        },
+        "LOCK": {
+          "support": 27,
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0
+        },
+        "HARVEST": {
+          "support": 23,
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0
+        }
+      }
+    },
+    "val": {
+      "samples": 184,
+      "accuracy": 0.6848,
+      "macro_f1": 0.4895,
+      "mouse_mae_px": 90.9,
+      "per_action": {
+        "IDLE": {
+          "support": 63,
+          "precision": 0.657,
+          "recall": 0.698,
+          "f1": 0.677
+        },
+        "WALK_W": {
+          "support": 48,
+          "precision": 0.709,
+          "recall": 0.812,
+          "f1": 0.757
+        },
+        "TURN": {
+          "support": 54,
+          "precision": 0.75,
+          "recall": 0.722,
+          "f1": 0.736
+        },
+        "ATTACK": {
+          "support": 10,
+          "precision": 0.4,
+          "recall": 0.2,
+          "f1": 0.267
+        },
+        "LOCK": {
+          "support": 4,
+          "precision": 0.5,
+          "recall": 0.5,
+          "f1": 0.5
+        },
+        "HARVEST": {
+          "support": 5,
+          "precision": 0.0,
+          "recall": 0.0,
+          "f1": 0.0
+        }
+      }
+    }
+  }
+}

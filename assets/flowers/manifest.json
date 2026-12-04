@@ -1,0 +1,56 @@
+[
+  {
+    "kind": "key_f",
+    "file": "key_f.png",
+    "source": "image-12.jpeg",
+    "region": [
+      0.1,
+      0.14,
+      0.92,
+      0.97
+    ],
+    "threshold": 0.68
+  },
+  {
+    "kind": "busy_cancel_word",
+    "file": "busy_cancel_word.png",
+    "source": "ArcheAgeChronicles_H4hg6mi28o.jpg",
+    "threshold": 0.56
+  },
+  {
+    "kind": "sickle_list",
+    "file": "sickle_list.png",
+    "source": "image-1.png",
+    "region": [
+      0.03,
+      0.08,
+      0.25,
+      0.2
+    ],
+    "threshold": 0.68
+  },
+  {
+    "kind": "sickle_available",
+    "file": "sickle_available.png",
+    "source": "image-1.png",
+    "region": [
+      0.045,
+      0.13,
+      0.28,
+      0.55
+    ],
+    "threshold": 0.52
+  },
+  {
+    "kind": "sickle_empty",
+    "file": "sickle_empty.png",
+    "source": "ArcheAgeChronicles_6x9MxOxoX5.png",
+    "region": [
+      0.195,
+      0.68,
+      0.26,
+      0.79
+    ],
+    "threshold": 0.6
+  }
+]

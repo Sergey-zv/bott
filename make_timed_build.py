@@ -31,16 +31,19 @@ ROOT = Path(__file__).resolve().parent
 
 # что попадает к покупателю (как в make_build.py, но без тестов и тренеровок)
 RUNTIME_FILES = [
-    "bot.py", "controller.py", "vision.py", "targeting.py", "screen_state.py",
+    "bot.py", "bot_profiles.py", "controller.py", "vision.py", "targeting.py", "screen_state.py",
+    "flower_vision.py", "flower_controller.py",
     "exit_guard.py", "yolo_detector.py", "marker_detector.py", "marker_association.py",
     "marker_model.py", "windows_io.py", "trial_mode.py", "replay_recording.py",
     "evaluate.py", "dataset.py", "detection_metrics.py",
     "quiet_warnings.py", "supervisor.py",
+    "human_monitor.py", "demo_schema.py", "teach.py",
+    "policy_model.py", "policy_controller.py",
     "config.json", "annotations.json", "exit_annotations.json", "marker_annotations.json",
     "requirements.txt", "timelock.py", "pc_check.py", "README.md",
 ]
 RUNTIME_DIRS = ["models", "assets", "dataset"]
-SKIP_MODELS = ("marker_svm", "turtles-2026")
+SKIP_MODELS = ("marker_svm", "turtles-2026", "policy.pt")
 
 GUARD = (
     "# --- ограничение срока сборки (вставлено make_timed_build.py) ---\n"
@@ -129,6 +132,7 @@ pause
 
 RUN_CMD = r"""@echo off
 setlocal
+chcp 65001 >nul
 set PYTHONUTF8=1
 set PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 cd /d "%~dp0"
@@ -136,8 +140,8 @@ set "PY=.venv\Scripts\python.exe"
 if exist "%PY%" goto run
 set "PY=python"
 :run
-%PY% bot.py --control --allow-bootstrap
-pause
+%PY% bot.py --menu --control --allow-bootstrap
+if not "%ERRORLEVEL%"=="0" pause
 """
 
 
@@ -210,7 +214,7 @@ def copy_runtime(target: Path, want_dataset: bool, source: Path) -> list[str]:
         for item in src.rglob("*"):
             if item.is_dir():
                 continue
-            if name == "models" and item.name.startswith(SKIP_MODELS):
+            if name == "models" and (item.name.startswith(SKIP_MODELS) or ".bak-" in item.name):
                 continue
             relative = item.relative_to(src)
             (dst / relative).parent.mkdir(parents=True, exist_ok=True)
@@ -303,10 +307,15 @@ def write_docs(target: Path, total_minutes: int, build_id: str, mode: str) -> No
         "   Запустите evaluate.cmd. Окно не закрывайте.\n"
         "   На видеокарте NVIDIA это 1-3 минуты, на процессоре 5-20 минут.\n"
         "   В конце должно быть DONE. Если FAILED — пришлите текст окна продавцу.\n\n"
-        "5. ЗАПУСК: ArchBot.cmd. Без шага 4 боевой режим не стартует — это защита\n"
-        "   от запуска на неверных настройках экрана.\n\n"
+        "5. ЗАПУСК: ArchBot.cmd. Откроется меню выбора бота:\n"
+        "     1. Кости           — фарм черепах\n"
+        "     2. Лесоруб         — рубка деревьев (скоро)\n"
+        "     3. Сборщик цветов  — сбор цветов\n"
+        "     0. Выход\n"
+        "   Без шага 4 боевой режим не стартует — это защита от неверных настроек экрана.\n\n"
         "   Быстрый тест без шага 4: trial.cmd (до 3 разделок, до 2 минут).\n\n"
-        "6. Клавиши: F8 старт/продолжить, F9 пауза, F10 стоп (отпускает клавиши).\n\n"
+        "6. Клавиши: F8 старт/продолжить, F9 пауза (нажать дважды — возврат в меню),\n"
+        "   F10 — сразу вернуться в меню выбора бота (отпускает клавиши).\n\n"
         "Когда срок закончится, бот сам штатно завершится и отпустит клавиши.\n"
         "Продление — у продавца.\n",
         encoding="utf-8")

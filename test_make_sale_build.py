@@ -300,6 +300,27 @@ class SelfCheckTests(unittest.TestCase):
     def test_patch_targets_are_reported(self):
         self.assertIn("bot.py", build.base.KEEP_SOURCE)
 
+    def test_archbot_cmd_opens_multibot_menu_and_utf8(self):
+        """У покупателя ArchBot.cmd обязан открывать меню всех ботов (--menu), а не сразу Кости."""
+        self.assertIn("--menu", build.RUNTIME_RUN)
+        self.assertIn("chcp 65001", build.RUNTIME_RUN)
+        self.assertIn("--menu", build.base.RUN_CMD)
+        self.assertIn("chcp 65001", build.base.RUN_CMD)
+        self.assertIn("Сборщик цветов", build.KAK_ZAPUSTIT)
+        self.assertIn("Flowers", build.KAK_ZAPUSTIT_EN)
+
+    def test_flower_and_menu_modules_in_runtime_files(self):
+        """Модули меню и сборщика цветов должны быть в списке сборки и компилироваться в .pyc."""
+        for name in ("bot_profiles.py", "flower_vision.py", "flower_controller.py"):
+            self.assertIn(name, build.base.RUNTIME_FILES)
+            self.assertNotIn(name, build.base.KEEP_SOURCE)
+
+    def test_clone_build_writes_docs_before_portable_cmd(self):
+        """В clone_build rewrite_cmd обязан идти ПОСЛЕ base.write_docs, чтобы не затереть runtime\\python."""
+        src = Path(build.__file__).read_text(encoding="utf-8")
+        clone_body = src.split("def clone_build(", 1)[1].split("def build_zip(", 1)[0]
+        self.assertLess(clone_body.index("base.write_docs("), clone_body.index("rewrite_cmd("))
+
 
 if __name__ == "__main__":
     unittest.main()

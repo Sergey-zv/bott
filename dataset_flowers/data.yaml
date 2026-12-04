@@ -1,0 +1,6 @@
+path: C:/Users/Andromeda/Documents/archeage-turtle-bot1/dataset_flowers
+train: images/train
+val: images/val
+test: images/test
+names:
+  0: flower

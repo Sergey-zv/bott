@@ -45,6 +45,36 @@ user32.SendInput.argtypes = [wt.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
 user32.SendInput.restype = wt.UINT
 user32.MapVirtualKeyW.argtypes = [wt.UINT, wt.UINT]
 
+# Magic tag stamped into dwExtraInfo of every bot-generated SendInput event so
+# human_monitor.py can separate real human corrections from the bot's own actions.
+BOT_INPUT_EXTRA_INFO = 0x41524348  # ASCII "ARCH"
+
+
+class HighResTimer:
+    """Request 1 ms Windows scheduler resolution so short mouse micro-steps don't stall 15.6 ms each."""
+
+    def __init__(self, period_ms=1):
+        self.period_ms = max(1, int(period_ms))
+        self._active = False
+        self._winmm = None
+
+    def __enter__(self):
+        try:
+            self._winmm = ctypes.WinDLL("winmm")
+            if self._winmm.timeBeginPeriod(self.period_ms) == 0:
+                self._active = True
+        except (OSError, AttributeError):
+            self._active = False
+        return self
+
+    def __exit__(self, *_):
+        if self._active and self._winmm is not None:
+            try:
+                self._winmm.timeEndPeriod(self.period_ms)
+            except (OSError, AttributeError):
+                pass
+            self._active = False
+
 
 def dpi_aware():
     try:
@@ -118,11 +148,13 @@ class SafeInput:
     MOUSE_FLAGS = {
         "left": (0x0002, 0x0004),
         "lmb": (0x0002, 0x0004),
+        "right": (0x0008, 0x0010),
+        "rmb": (0x0008, 0x0010),
         "middle": (0x0020, 0x0040),
         "mmb": (0x0020, 0x0040),
     }
 
-    def __init__(self, window, micro_step=8, max_hold_gap=1.0):
+    def __init__(self, window, micro_step=8, max_hold_gap=1.0, move_step_delay=0.002):
         self.window = window
         self.held = set()
         self._mouse_release_flags = set()
@@ -130,6 +162,7 @@ class SafeInput:
         self.interrupted = lambda: False
         self.micro_step = max(1, int(micro_step))
         self.max_hold_gap = max(0.2, float(max_hold_gap))
+        self.move_step_delay = max(0.0, float(move_step_delay))
         self.hold_deadline = None
         self._lock = threading.RLock()
 
@@ -149,7 +182,7 @@ class SafeInput:
     def key(self, vk, release=False):
         scan = user32.MapVirtualKeyW(vk, 0)
         event = INPUT(type=1)
-        event.ki = KEYBDINPUT(0, scan, 0x0008 | (0x0002 if release else 0), 0, 0)
+        event.ki = KEYBDINPUT(0, scan, 0x0008 | (0x0002 if release else 0), 0, BOT_INPUT_EXTRA_INFO)
         self.send(event)
 
     def _vk(self, name):
@@ -171,6 +204,7 @@ class SafeInput:
             try:
                 event = INPUT(type=0)
                 event.mi.dwFlags = up_flag
+                event.mi.dwExtraInfo = BOT_INPUT_EXTRA_INFO
                 self.send(event)
                 self._mouse_release_flags.discard(up_flag)
             except Exception as exc:  # noqa: BLE001 - release all inputs before reporting failures
@@ -228,18 +262,24 @@ class SafeInput:
 
     def _send_mouse_step(self, dx, dy):
         event = INPUT(type=0)
-        event.mi = MOUSEINPUT(int(dx), int(dy), 0, 0x0001, 0, 0)
+        event.mi = MOUSEINPUT(int(dx), int(dy), 0, 0x0001, 0, BOT_INPUT_EXTRA_INFO)
         self.send(event)
 
-    def move(self, dx, dy, step_delay=.004):
+    def move(self, dx, dy, step_delay=None, duration=0.0):
         self.guard()
-        substeps = split_move(dx, dy, self.micro_step)
+        dur = max(0.0, float(duration or 0.0))
+        step_size = min(self.micro_step, 18) if dur > 0 else self.micro_step
+        substeps = split_move(dx, dy, step_size)
+        if dur > 0 and len(substeps) > 1:
+            delay = max(self.move_step_delay, dur / (len(substeps) - 1))
+        else:
+            delay = self.move_step_delay if step_delay is None else float(step_delay)
         for index, (sx, sy) in enumerate(substeps):
             self.guard()
             with self._lock:
                 self._send_mouse_step(sx, sy)
-            if index + 1 < len(substeps) and step_delay > 0:
-                self.sleep(step_delay)
+            if index + 1 < len(substeps) and delay > 0:
+                self.sleep(delay)
 
     def hold(self, name, duration, steer=None, keep_held=False):
         self.guard()
@@ -283,6 +323,7 @@ class SafeInput:
         self.sleep(.12)
         event = INPUT(type=0)
         event.mi.dwFlags = 0x0002
+        event.mi.dwExtraInfo = BOT_INPUT_EXTRA_INFO
         with self._lock:
             self._mouse_release_flags.add(0x0004)
             self.mouse_held = True
@@ -303,6 +344,7 @@ class SafeInput:
         self.guard()
         event = INPUT(type=0)
         event.mi.dwFlags = down_flag
+        event.mi.dwExtraInfo = BOT_INPUT_EXTRA_INFO
         with self._lock:
             self._mouse_release_flags.add(up_flag)
             self.mouse_held = True
@@ -328,7 +370,7 @@ class SafeInput:
             )
         elif action.kind == "move":
             self.release()
-            self.move(*action.value)
+            self.move(*action.value, duration=getattr(action, "duration", 0.0))
         elif action.kind == "click":
             self.click(action.value)
         elif action.kind == "mouse_tap":

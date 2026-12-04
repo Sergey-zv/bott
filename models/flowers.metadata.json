@@ -1,0 +1,18 @@
+{
+  "trained_at": "2026-11-29T11:05:16.947530+00:00",
+  "architecture": "YOLO11n",
+  "pretrained_source": "Ultralytics official yolo11n.pt",
+  "classes": [
+    "flower"
+  ],
+  "epochs_requested": 90,
+  "imgsz": 960,
+  "batch": 2,
+  "device": "0",
+  "augmented_train": true,
+  "checkpoint": "C:\\Users\\Andromeda\\Documents\\archeage-turtle-bot1\\training\\flowers-full-aug-20261129-175706\\weights\\best.pt",
+  "test_used_for_training": false,
+  "annotations_sha256": "c4058578fc06f9b9547c5aa8163d743f9507080203a2a12b60e46c6bcf1dccab",
+  "weights_sha256": "396d2ca378c43218bfb48c3b4b35b3ba055ade76f54b1da8a0babd42e74aeed9",
+  "torch": "2.7.1+cu128"
+}

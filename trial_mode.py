@@ -122,7 +122,7 @@ class TrialBudget:
             clamped, error = self._approve_camera_delta(action.value, 720, 60)
             if error:
                 return self.stop(error)
-            result = Action("move", clamped)
+            result = Action("move", clamped, duration=float(getattr(action, "duration", 0.0) or 0.0))
         elif action.kind == "hold" and action.value in ("W", "S", "R"):
             max_pulse = .60 if action.value == "R" else .30
             if not math.isfinite(action.duration) or not 0 < action.duration <= max_pulse:

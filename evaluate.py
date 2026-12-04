@@ -122,7 +122,9 @@ def evaluate(device=None):
                  for x1, y1, x2, y2 in annotation["boxes"]]
         metrics = match_detections(obs.turtles, truth)
         split_rows[annotation["split"]].append(metrics)
-        if not truth:
+        # Count menu/non-world screen false positives separately from in-world hard-negative
+        # training frames (e.g. crocodiles in swamp-07/08, which are already scored in split metrics).
+        if not truth and not obs.world_visible:
             negative_fp += metrics["fp"]
         if stamp in LEGACY_CASES and metrics["tp"] > 0:
             legacy_hits += 1

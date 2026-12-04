@@ -41,12 +41,13 @@ PY_VERSION_USED = PY_VERSION
 
 RUNTIME_RUN = r"""@echo off
 setlocal
+chcp 65001 >nul
 set PYTHONUTF8=1
 set PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 cd /d "%~dp0"
 if not exist "runtime\python\python.exe" goto nopy
-"runtime\python\python.exe" bot.py --control --allow-bootstrap
-pause
+"runtime\python\python.exe" bot.py --menu --control --allow-bootstrap
+if not "%ERRORLEVEL%"=="0" pause
 exit /b 0
 :nopy
 echo [!] runtime\python\python.exe not found - folder was not extracted fully.
@@ -451,17 +452,19 @@ def verify_runtime(runtime: Path, build: Path) -> None:
             "    Частая причина: пакеты ставились другим питоном, чем runtime")
     print("[+] проверка в чистом окружении пройдена: все пакеты импортируются")
 
-    # вторая проверка: видят ли встроенный Python и НАШИ модули из папки сборки
-    result = run_python(runtime, build,
-                        "import timelock, vision, controller; print('imports ok')")
+    # вторая проверка: видят ли встроенный Python и НАШИ модули из папки сборки (кости + цветы + меню)
+    result = run_python(
+        runtime, build,
+        "import timelock, vision, controller, bot_profiles, flower_vision, flower_controller; print('imports ok')",
+    )
     if result.returncode != 0:
         error = (result.stderr or result.stdout or "").strip()
         raise SystemExit(
-            "[!] встроенный Python не видит модули бота (timelock/vision/controller):\n"
+            "[!] встроенный Python не видит модули бота (timelock/vision/controller/flowers):\n"
             f"{error[-600:]}\n"
             "    это лечится содержимым pythonXY._pth — в нём должна быть строка '..'\n"
-            "    проверь версию make_sale_build.py (нужна свежая из bot_clean_flat.zip)")
-    print("[+] модули бота импортируются из папки сборки: ok")
+            "    проверь версию make_sale_build.py")
+    print("[+] модули всех ботов (кости + цветы + меню) импортируются из папки сборки: ok")
 
 
 def decode_console(raw: bytes) -> str:
@@ -547,7 +550,7 @@ def clean_artifacts(build: Path) -> list[str]:
             if folder.is_dir():
                 shutil.rmtree(folder, ignore_errors=True)
                 removed.append(str(folder.relative_to(build)))
-    for pattern in ARTIFACT_FILES + ("*.log", "*.part"):
+    for pattern in ARTIFACT_FILES + ("*.log", "*.part", "*.bak-*"):
         for file in build.rglob(pattern):
             if file.is_file():
                 file.unlink(missing_ok=True)
@@ -591,10 +594,20 @@ def final_checks(build: Path, portable: bool, source: Path | None = None) -> Non
         (build / name).exists() for name in ("__pycache__", ".ultralytics")))
     check("есть diagnostics\\report.json (калибровка внутри)",
           (build / "diagnostics" / "report.json").is_file())
-    check("нет controller.py / vision.py (код скомпилирован)",
-          not (build / "controller.py").exists() and not (build / "vision.py").exists())
+    check("нет controller.py / vision.py / flower_*.py (код скомпилирован)",
+          not any((build / n).exists() for n in (
+              "controller.py", "vision.py", "bot_profiles.py", "flower_vision.py", "flower_controller.py")))
     check("есть *.pyc", any(build.glob("*.pyc")))
     check("есть models\\", (build / "models").is_dir())
+    check("есть assets\\flowers\\manifest.json (шаблоны сборщика цветов)",
+          (build / "assets" / "flowers" / "manifest.json").is_file())
+    if (build / "models" / "flowers.pt").is_file():
+        print("  [ok] есть models\\flowers.pt (YOLO сборщика цветов вшита)")
+    else:
+        print("  [i] models\\flowers.pt нет — сборщик цветов будет работать в гибридном режиме")
+    check("в ArchBot.cmd включено меню всех ботов (--menu)",
+          (build / "ArchBot.cmd").is_file()
+          and "--menu" in (build / "ArchBot.cmd").read_text(encoding="ascii", errors="ignore"))
     check("есть dataset\\images\\", (build / "dataset" / "images").is_dir())
     if portable:
         check("есть runtime\\python\\python.exe",
@@ -675,8 +688,8 @@ def clone_build(template: Path, target: Path, total: int, build_id: str, key: st
         raise SystemExit(f"[!] новый timelock.pyc не импортируется:\n{check.stderr[-500:]}")
     print(f"[+] проверка: {check.stdout.strip()}")
 
-    rewrite_cmd(target)
     base.write_docs(target, total, build_id, self_destruct)
+    rewrite_cmd(target)
     remove_seller_only_files(target)
     write_kak_zapustit(target, total)
     clear_license(target)
@@ -709,9 +722,17 @@ KAK_ZAPUSTIT = """ArchBot — как запустить
    (на NVIDIA 1-3 минуты, на процессоре 5-20 минут) и дождитесь DONE.
 
 5. ЗАПУСК: ArchBot.cmd (двойной клик). Окно не закрывайте.
-   Зайдите в игру, встаньте на берегу, нажмите F8.
+   Откроется меню выбора бота:
+     1. Кости           — фарм черепах
+     2. Лесоруб         — рубка деревьев (скоро)
+     3. Сборщик цветов  — сбор цветов
+     0. Выход
+   Выберите нужный режим (1 или 3), зайдите в игру и нажмите F8.
 
-6. Клавиши: F8 старт/продолжить, F9 пауза, F10 стоп (отпускает клавиши).
+6. Клавиши:
+     F8  — старт / продолжить (в окне игры)
+     F9  — пауза (нажать дважды — вернуться в меню выбора бота)
+     F10 — сразу выйти в меню выбора бота (отпускает клавиши)
 
 7. Если что-то не работает — запустите proverka.cmd и пришлите
    файл proverka.txt продавцу.
@@ -742,9 +763,17 @@ KAK_ZAPUSTIT_EN = """ArchBot - how to run
    and wait for DONE.
 
 5. START: double-click ArchBot.cmd. Do not close the window.
-   Log into the game, stand on the beach and press F8.
+   A bot selection menu will open:
+     1. Bones    - turtle farming
+     2. Lumber   - tree chopping (coming soon)
+     3. Flowers  - flower gathering
+     0. Exit
+   Pick a mode (1 or 3), switch to the game window and press F8.
 
-6. Keys: F8 start/resume, F9 pause, F10 stop (releases all keys).
+6. Keys:
+     F8  - start / resume (in the game window)
+     F9  - pause (press twice to return to the bot menu)
+     F10 - return to the bot menu immediately (releases all keys)
 
 7. If something does not work, run proverka.cmd and send the file
    proverka.txt to the seller.
@@ -829,6 +858,8 @@ def main() -> int:
     limit.add_argument("--hours", type=float)
     limit.add_argument("--minutes", type=float)
     parser.add_argument("--cuda", action="store_true", help="сборка с CUDA (torch ~2.5 ГБ)")
+    parser.add_argument("--with-policy", action="store_true",
+                        help="включить обученную политику (models/policy.npz) по умолчанию у покупателя")
     parser.add_argument("--self-destruct", choices=("stop", "wipe"), default="stop")
     parser.add_argument("--no-dataset", action="store_true", help="не включать dataset\\images")
     parser.add_argument("--no-portable", action="store_true", help="без встроенного Python (для отладки)")
@@ -920,6 +951,23 @@ def main() -> int:
     target.mkdir(parents=True)
     copied = base.copy_runtime(target, want_dataset=not args.no_dataset, source=source)
     print(f"[+] файлов: {len(copied)}")
+
+    # Настройка обученной политики в копии сборки покупателя
+    target_cfg_path = target / "config.json"
+    has_policy = (target / "models" / "policy.npz").is_file()
+    if target_cfg_path.is_file():
+        t_cfg = json.loads(target_cfg_path.read_text(encoding="utf-8"))
+        pol_cfg = t_cfg.setdefault("policy", {})
+        if args.with_policy:
+            if not has_policy:
+                print("[!] запрошен --with-policy, но нет models\\policy.npz (сначала обучи через teach.cmd / train_policy.cmd)")
+                return 1
+            pol_cfg["enabled"] = True
+            target_cfg_path.write_text(json.dumps(t_cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            print("[+] обученная политика ВКЛЮЧЕНА по умолчанию у покупателя (models\\policy.npz)")
+        elif has_policy:
+            state_str = "ВКЛЮЧЕНА" if pol_cfg.get("enabled") else "лежит в models\\policy.npz, но выключена (добавь --with-policy чтобы включить)"
+            print(f"[i] нейрополитика: {state_str}")
 
     step("2/6 вписываю срок и проверку при старте")
     base.patch_timelock(target, total, build_id, os.urandom(24).hex(), args.self_destruct)

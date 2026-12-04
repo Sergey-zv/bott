@@ -92,10 +92,6 @@ def detect_carcass_diamonds(image, turtles):
     if not turtles:
         return []
     h, w = image.shape[:2]
-    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY).astype(np.float32)
-    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
-    val = hsv[:, :, 2].astype(np.float32)
-    sat = hsv[:, :, 1].astype(np.float32)
     hits = []
     for turtle in turtles:
         bx, by, bw, bh = turtle.box
@@ -110,8 +106,20 @@ def detect_carcass_diamonds(image, turtles):
         y2 = min(h - 6, round(by + bh + pad_bot))
         if x2 - x1 < 12 or y2 - y1 < 12:
             continue
-        v_roi = val[y1:y2, x1:x2]
-        s_roi = sat[y1:y2, x1:x2]
+        # Convert only the local turtle patch (+ 6px patch apron for 11x11 kernel)
+        # instead of converting the entire 1280x720 frame to float32 gray + HSV.
+        px1 = max(0, x1 - 6)
+        py1 = max(0, y1 - 6)
+        px2 = min(w, x2 + 6)
+        py2 = min(h, y2 + 6)
+        patch_bgr = image[py1:py2, px1:px2]
+        gray_p = cv2.cvtColor(patch_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        hsv_p = cv2.cvtColor(patch_bgr, cv2.COLOR_BGR2HSV)
+        val_p = hsv_p[:, :, 2].astype(np.float32)
+        sat_p = hsv_p[:, :, 1].astype(np.float32)
+        ox, oy = x1 - px1, y1 - py1
+        v_roi = val_p[oy:oy + (y2 - y1), ox:ox + (x2 - x1)]
+        s_roi = sat_p[oy:oy + (y2 - y1), ox:ox + (x2 - x1)]
         # Pass 1 catches dark/wet shells (val ~202..225); pass 2 isolates crisp white
         # diamonds sitting on bright sunlit water (even after 4:2:0 JPEG chroma bleed).
         m1 = ((v_roi >= 198) & (s_roi <= 44)).astype(np.uint8)
@@ -137,9 +145,12 @@ def detect_carcass_diamonds(image, turtles):
                         cx, cy = cx0 + dx, cy0 + dy
                         if not (6 <= cx < w - 6 and 6 <= cy < h - 6):
                             continue
-                        pv = val[cy - 5:cy + 6, cx - 5:cx + 6]
-                        ps = sat[cy - 5:cy + 6, cx - 5:cx + 6]
-                        pg = gray[cy - 5:cy + 6, cx - 5:cx + 6]
+                        lcx, lcy = cx - px1, cy - py1
+                        if lcx < 5 or lcy < 5 or lcx + 6 > val_p.shape[1] or lcy + 6 > val_p.shape[0]:
+                            continue
+                        pv = val_p[lcy - 5:lcy + 6, lcx - 5:lcx + 6]
+                        ps = sat_p[lcy - 5:lcy + 6, lcx - 5:lcx + 6]
+                        pg = gray_p[lcy - 5:lcy + 6, lcx - 5:lcx + 6]
                         inner_v = float(pv[_DIAMOND_INNER].mean())
                         inner_s = float(ps[_DIAMOND_INNER].mean())
                         inner_std = float(pg[_DIAMOND_INNER].std())
@@ -283,7 +294,62 @@ class Observation:
     marker_roi_attempted: bool = False
     exit_close: bool = False
     exit_boxes: list[Detection] = field(default_factory=list)
+    sky_high: bool = False
+    sky_ratio: float = 0.0
     scores: dict = field(default_factory=dict)
+
+
+def detect_sky_high(image):
+    """Detect when the 3rd-person camera is pitched too high into the sky (~0.7 ms).
+
+    Returns (sky_high: bool, top_sky_ratio: float).
+    Checks the upper 2%..28% strip (excluding the compass bar) and 28%..48% band for smooth
+    sky/cloud pixels (day blue, bright overcast haze, warm dawn/sunset, dark-blue night sky).
+    Ground, rocks, trees, and water-with-bank-above keep top_sky <= 0.46 and high texture.
+    """
+    if image is None or image.size == 0 or image.ndim != 3:
+        return False, 0.0
+    h = image.shape[0]
+    top_half = image[:max(2, h // 2)]
+    small = cv2.resize(top_half, (320, 90), interpolation=cv2.INTER_LINEAR)
+    hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+    grad = cv2.magnitude(gx, gy)
+
+    def _band_sky(y1_f, y2_f, skip_compass=False):
+        ya = max(0, int(180 * y1_f))
+        yb = min(90, int(180 * y2_f))
+        xa, xb = int(320 * 0.04), int(320 * 0.96)
+        if yb <= ya or xb <= xa:
+            return 0.0, 99.0
+        mask = np.ones((yb - ya, xb - xa), dtype=bool)
+        if skip_compass:
+            cy1 = max(0, int(180 * 0.03) - ya)
+            cy2 = max(0, min(yb - ya, int(180 * 0.13) - ya))
+            cx1 = int(320 * 0.28) - xa
+            cx2 = int(320 * 0.72) - xa
+            mask[cy1:cy2, cx1:cx2] = False
+        sub_h = hsv[ya:yb, xa:xb, 0][mask]
+        sub_s = hsv[ya:yb, xa:xb, 1][mask]
+        sub_v = hsv[ya:yb, xa:xb, 2][mask]
+        sub_g = grad[ya:yb, xa:xb][mask]
+        sub_b = small[ya:yb, xa:xb, 0][mask].astype(np.int16)
+        sub_r = small[ya:yb, xa:xb, 2][mask].astype(np.int16)
+
+        smooth = sub_g < 34.0
+        blue_sky = (sub_b >= sub_r - 8) & (sub_v >= 70) & (sub_h >= 80) & (sub_h <= 140)
+        bright_haze = (sub_v >= 165) & (sub_s <= 68)
+        warm_sky = (sub_g < 18.0) & (sub_v >= 175) & (sub_s <= 115) & (sub_h <= 32)
+        night_sky = (sub_g < 12.0) & (sub_v <= 80) & (sub_b >= sub_r + 4) & (sub_s <= 175)
+        sky = smooth & (blue_sky | bright_haze | warm_sky | night_sky)
+        return float(sky.mean()), float(sub_g.mean())
+
+    top_sky, top_grad = _band_sky(0.02, 0.28, skip_compass=True)
+    mid_sky, _ = _band_sky(0.28, 0.48, skip_compass=False)
+    sky_high = (top_sky >= 0.62 and top_grad <= 38.0) and (top_sky >= 0.78 or mid_sky >= 0.42)
+    return bool(sky_high), round(top_sky, 3)
 
 
 class Vision:
@@ -342,6 +408,50 @@ class Vision:
                 self.templates.append((item, masked_text_template(image)))
             else:
                 self.templates.append((item, edges(image)))
+        self._edge_roi = self._union_template_region(world_text=False)
+        self._prompt_roi = self._union_template_region(world_text=True)
+
+    def _union_template_region(self, world_text: bool):
+        boxes = []
+        for item, _ in self.templates:
+            kind = item["kind"]
+            if (kind in WORLD_TEXT_KINDS) != world_text:
+                continue
+            if kind in ("harvest", "busy"):
+                boxes.append((0.15, 0.25, 0.90, 0.99))
+            else:
+                boxes.append(tuple(item.get("region", [0.04, 0.12, 0.96, 0.83])))
+        if not boxes:
+            return None
+        return (
+            min(b[0] for b in boxes),
+            min(b[1] for b in boxes),
+            max(b[2] for b in boxes),
+            max(b[3] for b in boxes),
+        )
+
+    @staticmethod
+    def _cropped_transform(image, union_box, fn, pad=6):
+        """Apply a spatial transform only inside the union ROI (+ apron for filter border parity)."""
+        if union_box is None:
+            return None, (0, 0)
+        h, w = image.shape[:2]
+        ux1, uy1, ux2, uy2 = union_box
+        x1 = max(0, round(ux1 * w) - pad)
+        y1 = max(0, round(uy1 * h) - pad)
+        x2 = min(w, round(ux2 * w) + pad)
+        y2 = min(h, round(uy2 * h) + pad)
+        return fn(image[y1:y2, x1:x2]), (x1, y1)
+
+    @staticmethod
+    def _slice_from_roi(transformed, origin, full_w, full_h, region):
+        ox, oy = origin
+        rx1, ry1, rx2, ry2 = region
+        x1 = max(0, round(rx1 * full_w) - ox)
+        y1 = max(0, round(ry1 * full_h) - oy)
+        x2 = min(transformed.shape[1], round(rx2 * full_w) - ox)
+        y2 = min(transformed.shape[0], round(ry2 * full_h) - oy)
+        return transformed[y1:y2, x1:x2]
 
     def reset_tracking(self):
         self.selector.reset()
@@ -363,12 +473,27 @@ class Vision:
             self.exit_guard.detect(blank)
         self.reset_tracking()
 
-    def observe(self, raw, now=None):
+    def _marker_search_rois(self, turtles):
+        """Build targeted reticle search boxes around detected turtles + central lock zone."""
+        rois = [
+            (round(self.width * 0.34), round(self.height * 0.20),
+             round(self.width * 0.66), round(self.height * 0.66)),
+        ]
+        for t in turtles:
+            if getattr(t, "out_of_bounds", False) or getattr(t, "looted", False):
+                continue
+            bx, by, bw, bh = t.box
+            pad = 54
+            rois.append((round(bx - pad), round(by - pad), round(bx + bw + pad), round(by + bh + pad)))
+        return rois
+
+    def observe(self, raw, now=None, state_hint=None):
         from marker_association import marker_inside, merge_recovered, recover_turtle
         now = time.monotonic() if now is None else now
         image = normalize(raw, self.width)
-        edge_image = edges(image)
-        prompt_image = text_highpass(image)
+        fh, fw = image.shape[:2]
+        edge_roi, edge_origin = self._cropped_transform(image, self._edge_roi, edges, pad=6)
+        prompt_roi, prompt_origin = self._cropped_transform(image, self._prompt_roi, text_highpass, pad=6)
         obs = Observation()
         obs.turtles = self.detector.detect(image)
         obs.scores["turtle"] = max((target.score for target in obs.turtles), default=0.0)
@@ -386,13 +511,23 @@ class Vision:
             # Knife sub-item templates only exist inside the equipment/knife UI menus.
             if kind in ("knife_available", "knife_equipped") and not (obs.equipment or obs.knife_list):
                 continue
+            # During live play (state_hint supplied), skip duplicate harvest template once matched.
+            if state_hint is not None and kind == "harvest" and obs.harvest:
+                continue
             is_world_text = kind in WORLD_TEXT_KINDS
             if kind in ("harvest", "busy"):
                 # Wide world region so low/side-positioned [F] Разделать тушу / Отмена prompts never clip.
-                region = [0.15, 0.25, 0.90, 0.92]
+                region = [0.15, 0.25, 0.90, 0.99]
             else:
                 region = item.get("region", [0.04, 0.12, 0.96, 0.83])
-            search = crop(prompt_image if is_world_text else edge_image, region)
+            if is_world_text:
+                if prompt_roi is None:
+                    continue
+                search = self._slice_from_roi(prompt_roi, prompt_origin, fw, fh, region)
+            else:
+                if edge_roi is None:
+                    continue
+                search = self._slice_from_roi(edge_roi, edge_origin, fw, fh, region)
             th, tw = template.shape[:2]
             if search.shape[0] < th or search.shape[1] < tw:
                 continue
@@ -423,8 +558,16 @@ class Vision:
         obs.scores["compass"] = screen.compass_score
         if blocked:
             self.reset_tracking()
-        if obs.world_visible and self.marker_enabled and self.marker_detector is not None:
-            obs.markers = self.marker_detector.detect(image)
+        skip_markers = state_hint in ("HARVEST", "HARVEST_CONFIRM")
+        if obs.world_visible and self.marker_enabled and self.marker_detector is not None and not skip_markers:
+            if state_hint is not None and obs.turtles:
+                rois = self._marker_search_rois(obs.turtles)
+                try:
+                    obs.markers = self.marker_detector.detect(image, search_rois=rois)
+                except TypeError:
+                    obs.markers = self.marker_detector.detect(image)
+            else:
+                obs.markers = self.marker_detector.detect(image)
             tracked = self.marker_tracker.update(obs.markers, now)
         else:
             self.marker_tracker.reset()
@@ -450,9 +593,13 @@ class Vision:
             from exit_guard import evaluate_exit_guard
             # The exit boundary does not move between frames, but a second YOLO pass per frame
             # doubled inference latency (stale frames -> missed approaches). Run the exit model
-            # only every refresh_seconds and re-evaluate the cheap geometry on every frame.
+            # only every refresh_seconds, and never stall active combat/harvesting frames.
             refresh = float((self.config.get("exit_guard") or {}).get("refresh_seconds", 1.0))
-            if self._exit_boxes is None or (now - self._exit_boxes_at) >= refresh:
+            defer_exit = (
+                state_hint in ("ATTACK", "HARVEST", "HARVEST_CONFIRM", "LOOT")
+                and self._exit_boxes is not None
+            )
+            if not defer_exit and (self._exit_boxes is None or (now - self._exit_boxes_at) >= refresh):
                 self._exit_boxes = self.exit_guard.detect(image)
                 self._exit_boxes_at = now
             obs.exit_boxes = self._exit_boxes
@@ -511,7 +658,7 @@ class Vision:
                     if t_score >= self.config.get("missing_knife_toast_threshold", 0.72):
                         obs.missing_knife = True
                         obs.scores["missing_knife"] = max(obs.scores.get("missing_knife", 0.0), t_score)
-            if not obs.missing_knife and self._knife_icon_red is not None:
+            if not obs.missing_knife and self._knife_icon_red is not None and state_hint not in ("SEARCH", "APPROACH"):
                 wx1, wy1 = round(0.25 * self.width), round(0.417 * self.height)
                 wx2, wy2 = round(0.875 * self.width), round(0.889 * self.height)
                 w_roi = image[wy1:wy2, wx1:wx2]
@@ -557,6 +704,34 @@ class Vision:
                 if rx2 > rx1 and ry2 > ry1:
                     core_mask[ry1:ry2, rx1:rx2] = chat_band_core[ry1 - chat_top_y:ry2 - chat_top_y, rx1:rx2]
                     halo_mask[ry1:ry2, rx1:rx2] = chat_band_halo[ry1 - chat_top_y:ry2 - chat_top_y, rx1:rx2]
+            # Also keep compact, bright carcass glow orbs in the 0.54..0.60 buffer band above the
+            # chat box even if YOLO momentarily misses the dead turtle box (chat text has maxV<=186
+            # and fill<=0.15, whereas real carcass orbs have maxV>=225 and fill>=0.22).
+            if int(np.count_nonzero(chat_band_core)) >= 10:
+                band_grouped = cv2.dilate(chat_band_halo, np.ones((5, 5), np.uint8))
+                bn, bl, bst, _ = cv2.connectedComponentsWithStats(band_grouped)
+                band_hsv = hsv[chat_top_y:chat_strict_y, :chat_right_x]
+                band_roi = roi[chat_top_y:chat_strict_y, :chat_right_x]
+                for b_idx in range(1, bn):
+                    bm = (bl == b_idx) & (chat_band_halo > 0)
+                    bhp = int(np.count_nonzero(bm))
+                    bcp = int(np.count_nonzero((bl == b_idx) & (chat_band_core > 0)))
+                    bw_b = int(bst[b_idx, cv2.CC_STAT_WIDTH])
+                    bh_b = int(bst[b_idx, cv2.CC_STAT_HEIGHT])
+                    if bcp < 10 or bhp < 22 or bw_b > 28 or bh_b > 28:
+                        continue
+                    if bhp / max(1, bw_b * bh_b) < 0.22:
+                        continue
+                    bvh = band_hsv[bm]
+                    bvb = band_roi[bm].astype(np.float32)
+                    bge = float((bvb[:, 1] - 0.5 * (bvb[:, 0] + bvb[:, 2])).mean())
+                    if int(bvh[:, 2].max()) >= 225 and int(bvh[:, 1].max()) >= 120 and bge >= 38.0:
+                        core_mask[chat_top_y:chat_strict_y, :chat_right_x][bl == b_idx] = (
+                            chat_band_core[bl == b_idx]
+                        )
+                        halo_mask[chat_top_y:chat_strict_y, :chat_right_x][bl == b_idx] = (
+                            chat_band_halo[bl == b_idx]
+                        )
             hotbar_y = max(0, round(0.74 * self.height) - y1)
             hotbar_x = max(0, round(0.82 * self.width) - x1)
             core_mask[hotbar_y:, hotbar_x:] = 0
@@ -618,7 +793,13 @@ class Vision:
                           and (max_sat >= 130 or sunlit_orb) and max_val >= 205)
                 small_fg = (core_pixels >= 6 and halo_pixels >= 10 and max_sat >= 155 and max_val >= 180
                             and green_excess >= 42.0)
-                in_fg = (big_fg or small_fg) and (fg_x1 <= gx <= fg_x2 and fg_y1 <= gy <= fg_y2)
+                compact_sunlit_fg = (
+                    sunlit_orb and core_pixels >= 6 and halo_pixels >= 26
+                    and max_val >= 228 and bw <= 28 and bh <= 28 and fill >= 0.22
+                )
+                in_fg = (big_fg or small_fg or compact_sunlit_fg) and (
+                    fg_x1 <= gx <= fg_x2 and fg_y1 <= gy <= fg_y2
+                )
                 if not (on_turtle or in_fg):
                     continue
                 priority = _carcass_priority(gx, gy, halo_pixels, on_turtle)
@@ -636,6 +817,64 @@ class Vision:
                         best_priority = priority
                         chosen = (dx_c, dy_c)
                         obs.carcass_diamond = True
+            if chosen is None:
+                # Pale-sand / midday washed-out green carcass orb fallback: runs ONLY after
+                # both the primary green detector and white-diamond fallback find nothing, so
+                # sunlit moss/grass/harvest-diamond frames stay untouched while pale glowing
+                # carcasses (S~85..100, V>=228, compact round orb fill>=0.24) are never lost.
+                pale_core = cv2.inRange(hsv, (35, 76, 160), (90, 255, 255))
+                pale_halo = cv2.inRange(hsv, (34, 64, 135), (90, 255, 255))
+                pale_core[chat_strict_y:, :chat_right_x] = 0
+                pale_halo[chat_strict_y:, :chat_right_x] = 0
+                pale_core[hotbar_y:, hotbar_x:] = 0
+                pale_halo[hotbar_y:, hotbar_x:] = 0
+                if int(np.count_nonzero(pale_core)) >= 16:
+                    pg = cv2.dilate(pale_halo, np.ones((5, 5), np.uint8))
+                    pn, pl, pst, pctr = cv2.connectedComponentsWithStats(pg)
+                    pale_y1 = round(0.24 * self.height)
+                    for plb in range(1, pn):
+                        pm = (pl == plb) & (pale_halo > 0)
+                        php = int(np.count_nonzero(pm))
+                        pcp = int(np.count_nonzero((pl == plb) & (pale_core > 0)))
+                        if pcp < 16 or php < 35:
+                            continue
+                        pbw = int(pst[plb, cv2.CC_STAT_WIDTH])
+                        pbh = int(pst[plb, cv2.CC_STAT_HEIGHT])
+                        if not (10 <= pbw <= 32 and 10 <= pbh <= 32):
+                            continue
+                        pfill = php / max(1, pbw * pbh)
+                        if pfill < 0.24 or (max(pbw, pbh) / max(1, min(pbw, pbh))) > 1.8:
+                            continue
+                        pvh = hsv[pm]
+                        pvb = roi[pm].astype(np.float32)
+                        pge_arr = pvb[:, 1] - 0.5 * (pvb[:, 0] + pvb[:, 2])
+                        pge_mean = float(pge_arr.mean())
+                        pge_max = float(pge_arr.max())
+                        pmax_s = int(pvh[:, 1].max())
+                        pmax_v = int(pvh[:, 2].max())
+                        if pmax_s < 85 or pmax_v < 228 or pge_mean < 29.0 or pge_max < 40.0:
+                            continue
+                        gx = round(x1 + pctr[plb][0])
+                        gy = round(y1 + pctr[plb][1])
+                        matching_turtles = [
+                            t for t in obs.turtles
+                            if t.box[0] - 12 <= gx <= t.box[0] + t.box[2] + 12
+                            and t.box[1] - 24 <= gy <= t.box[1] + t.box[3] + 12
+                        ]
+                        on_turtle = bool(matching_turtles)
+                        if on_turtle and all(t.looted for t in matching_turtles):
+                            continue
+                        in_pale_fg = (
+                            pcp >= 22 and php >= 48 and pmax_v >= 232 and pge_max >= 41.0
+                            and pfill >= 0.26
+                            and fg_x1 <= gx <= fg_x2 and pale_y1 <= gy <= fg_y2
+                        )
+                        if not (on_turtle or in_pale_fg):
+                            continue
+                        priority = _carcass_priority(gx, gy, php, on_turtle)
+                        if priority > best_priority:
+                            best_priority = priority
+                            chosen = (gx, gy)
             if chosen is not None:
                 obs.green = True
                 obs.green_center = chosen
@@ -716,6 +955,15 @@ class Vision:
             if best_bar is not None:
                 obs.enemy_hp = True
                 obs.enemy_hp_center = best_bar
+        # Detect camera pitched too high into the sky (runs even when glare hides the compass,
+        # skipped only inside equipment/knife menus or when a turtle/carcass is already visible).
+        if not obs.equipment and not obs.knife_list:
+            sky_high, sky_ratio = detect_sky_high(image)
+            obs.sky_ratio = sky_ratio
+            obs.scores["sky"] = sky_ratio
+            obs.sky_high = bool(
+                sky_high and obs.turtle is None and not obs.green and not obs.harvest and not obs.busy
+            )
         return obs, image
 
 
@@ -756,7 +1004,7 @@ def annotate(image, observation):
     flags = [name for name in ("harvest", "busy", "missing_knife", "equipment",
                               "knife_list", "knife_available", "knife_equipped",
                               "hud", "alive", "green", "carcass_diamond", "enemy_hp",
-                              "camera_locked", "target_lock", "exit_close")
+                              "camera_locked", "target_lock", "exit_close", "sky_high")
              if getattr(observation, name)]
     cv2.putText(image, " | ".join(flags), (15, 25),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.52, (0, 255, 0), 1)

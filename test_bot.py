@@ -16,7 +16,9 @@ if WINDOWS:
 
 
 def config():
-    return json.loads((ROOT / "config.json").read_text("utf-8"))
+    example = ROOT / "config.example.json"
+    src = example if example.is_file() else (ROOT / "config.json")
+    return json.loads(src.read_text("utf-8"))
 
 
 def world(**kwargs):

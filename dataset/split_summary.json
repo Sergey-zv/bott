@@ -1,7 +1,7 @@
 {
   "train": {
-    "images": 71,
-    "objects": 175
+    "images": 100,
+    "objects": 241
   },
   "val": {
     "images": 13,
@@ -12,7 +12,7 @@
     "objects": 18
   },
   "train_augmented": {
-    "images": 582,
-    "objects": 1343
+    "images": 828,
+    "objects": 1855
   }
 }
